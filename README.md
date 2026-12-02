@@ -1,0 +1,216 @@
+# lampac-fixed
+
+Готовый к развёртыванию набор для **[lampac-nextgen/lampac](https://github.com/lampac-nextgen/lampac)** с исправлениями, которые мы накопили на боевом стенде.
+
+Это **не форк исходников** и не пересборка образа: репозиторий использует официальный образ `ghcr.io/lampac-nextgen/lampac:latest` и добавляет к нему:
+
+- проверенный `init.conf`;
+- патченные `ts.js` (TorrServer) и `gst.js` (GStreamer/AVI);
+- override-плагины Lampa (`lampainit.js`, `deny.js`);
+- nginx с прокси RuTube;
+- `docker-compose.yml` и установщик.
+
+## Быстрый старт
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/DrVidjet/lampac-fixed/main/install.sh | sudo bash
+```
+
+Установщик:
+
+1. поставит Docker, если его нет;
+2. скачает этот репозиторий в `/opt/lampac-fixed`;
+3. сгенерирует токен accsdb и пароль TorrServer;
+4. создаст каталоги и выставит права (uid/gid 1000);
+5. запустит `docker compose up -d`;
+6. применит настройки TorrServer (`UseDisk=false`, кэш 128 МБ, preload 100);
+7. выведет адрес, токен и пароль.
+
+По умолчанию:
+
+- Lampa: `http://<IP>:8080`
+- каталог: `/opt/lampac-fixed`
+- медиа: `/mnt/media` (переопределяется `MEDIA_PATH`)
+
+```bash
+MEDIA_PATH=/mnt/media INSTALL_DIR=/opt/lampac-fixed \
+  curl -fsSL https://raw.githubusercontent.com/DrVidjet/lampac-fixed/main/install.sh | sudo bash
+```
+
+## Что исправлено
+
+| Проблема | Решение |
+|---|---|
+| TorrServer отдавал 401 из-за Basic-кред в `/ts.js` | патч `ts.js`: креды не подставляются при `accsdb=false`, чистятся устаревшие |
+| «Не удалось подключиться к TorrServer» | truthiness-проверка `Storage.get`, guard `stale.auth` |
+| AVI не играет | `gst.transcodeAVI=true` + патч `gst.js` |
+| Пароль в Lampa виден как текст | `password: true` + DOM-маскировка в `deny.js` |
+| Слепые зоны кликов мышью | `appReplace` для `canClick`/`noDubleClick` + runtime `platform=browser` + rescue скруглённых углов |
+| Тип навигации | по умолчанию «Пульт с мышкой» |
+| Заставка | по умолчанию «Природа» |
+| Буфер предзагрузки | по умолчанию выключен |
+| Android-плеер | по умолчанию встроенный плеер Lampa |
+| Лишние источники | убраны «Shots» и «Онлайн», остались «Торренты» и «Трейлеры» |
+| Трейлеры только с YouTube | источник RuTube: поиск + HLS через nginx-прокси + встроенный `Lampa.Player` |
+| Утечка доступа к TorrServer | accsdb-токен, `defaultPasswd`, Basic-auth, без публикации 9118/9085 |
+
+## Состав
+
+```
+.
+├── docker-compose.yml
+├── init.conf                 # шаблон, секреты подставляются установщиком
+├── install.sh                # curl | sudo bash
+├── nginx/nginx.conf          # HTTP 8080 + RuTube-прокси
+├── overrides/
+│   ├── deny.js               # маскировка пароля
+│   └── lampainit.js          # RuTube-трейлеры, click rescue, platform fix
+├── plugins/
+│   ├── gst.js                # GStreamer/AVI
+│   └── torrserver-plugins.js # патченный ts.js
+└── scripts/update.sh
+```
+
+## Docker Compose
+
+```yaml
+name: lampac-fixed
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  lampac:
+    image: ghcr.io/lampac-nextgen/lampac:latest
+    container_name: lampac
+    network_mode: host
+    restart: unless-stopped
+    shm_size: 1024mb
+    ulimits:
+      core: 0
+    environment:
+      TZ: ${TZ:-Europe/Samara}
+    volumes:
+      - ./init.conf:/lampac/init.conf
+      - ./passwd:/lampac/passwd
+      - ./data/cache:/lampac/cache
+      - ./data/database:/lampac/database
+      - ./data/ts:/lampac/data/ts
+      - ./data/dlna:/lampac/data/dlna
+      - ./data/cloudflare:/lampac/data/cloudflare
+      - ${MEDIA_PATH:-./media}:/mnt/media
+      - ./plugins/torrserver-plugins.js:/lampac/module/TorrServer/plugins.js:ro
+      - ./plugins/gst.js:/lampac/module/GStreamer/plugins/gst.js:ro
+      - ./overrides:/lampac/plugins/override:ro
+    logging: *default-logging
+
+  jackett:
+    image: lscr.io/linuxserver/jackett:latest
+    container_name: jackett
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      PUID: 0
+      PGID: 0
+      TZ: ${TZ:-Europe/Samara}
+      AUTO_UPDATE: "true"
+    volumes:
+      - ./data/jackett:/config
+      - ${MEDIA_PATH:-./media}/downloads:/downloads
+      - ${MEDIA_PATH:-./media}:/mnt/media
+    logging: *default-logging
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: lampac-fixed-nginx
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - lampac
+    logging: *default-logging
+```
+
+`MEDIA_PATH` и `TZ` берутся из `.env` (создаёт установщик) или окружения.
+
+## Ручная установка
+
+```bash
+git clone https://github.com/DrVidjet/lampac-fixed.git
+cd lampac-fixed
+
+# 1. Секреты
+TOKEN="$(openssl rand -hex 16)"
+TSPASS="$(openssl rand -hex 8)"
+python3 - init.conf "$TOKEN" "$TSPASS" <<'PY'
+import json, sys
+p, token, tspass = sys.argv[1:4]
+c = json.load(open(p))
+for u in c["accsdb"]["users"]:
+    u["id"] = token
+c["TorrServer"]["defaultPasswd"] = tspass
+json.dump(c, open(p, "w"), ensure_ascii=False, indent=2)
+PY
+
+# 2. Каталоги и права (lampac работает от uid 1000)
+mkdir -p data/{cache,database,ts,dlna,cloudflare,jackett} /mnt/media/torrents
+touch passwd
+chown -R 1000:1000 data passwd /mnt/media/torrents
+chmod 600 passwd
+
+# 3. Запуск
+docker compose up -d
+```
+
+Откройте `http://<IP>:8080`, войдите через «Вход по паролю» токеном из шага 1.
+
+## HTTPS и свой домен
+
+В комплекте nginx слушает **8080 без TLS** — так проще запустить с нуля. Для боевого домена:
+
+1. поставьте контейнер за существующий reverse proxy (nginx/Caddy) с Let's Encrypt;
+2. либо добавьте в `nginx/nginx.conf` `listen 443 ssl;` и смонтируйте сертификаты.
+
+При внешнем proxy обязательно продублируйте три location:
+
+- `/rutube-api/` → `https://rutube.ru/api/`
+- `/rutube-master/` → `https://bl.rutube.ru/`
+- `~ ^/rutube-hls/(?<rhhost>[^/]+)/(?<rhpath>.*)$` → `https://$rhhost/$rhpath$is_args$args`
+
+Иначе встроенный плеер RuTube-трейлеров не сможет получить HLS.
+
+## TorrServer
+
+- `UseDisk=false` — при просмотре на диск не пишется.
+- `TorrentsSavePath=/mnt/media/torrents` — остаётся на случай временного включения диска.
+- `PreloadCache=100`, `CacheSize=128 МБ`.
+- Отдельной кнопки «скачать на диск» нет: `&save` пишет торрент в БД, `/download/:size` — тест скорости.
+
+## Обновление
+
+```bash
+cd /opt/lampac-fixed
+docker compose pull
+docker compose up -d
+```
+
+Если обновился образ lampac и в нём изменился `lampainit.js`, override может отстать. Тогда обновите `overrides/lampainit.js` из нового образа и заново примените наши вставки (RuTube, click rescue, platform fix). `init.conf` и секреты при обновлении не трогаются.
+
+## «Нативная» установка
+
+`curl | bash` — это установка **Docker-стека** на чистый хост, без сборки .NET-приложения. Полностью нативная установка lampac без Docker здесь не поддерживается: upstream поставляет образ и модули, а наши исправления рассчитаны на этот образ.
+
+## Безопасность
+
+- `accsdb` включён; токен и `defaultPasswd` генерируются случайно.
+- Не публикуйте наружу `9118` (lampac) и `9085` (TorrServer) — только nginx.
+- Токен/пароль — секреты. Не коммитьте `init.conf` после подстановки значений.
+- `passwd` (root-пароль AdminPanel) создаётся пустым; задайте свой, если используете `/stats` и AdminPanel.
+
+## Атрибуция
+
+Используется образ и модули [lampac-nextgen/lampac](https://github.com/lampac-nextgen/lampac). Права на upstream-код и образ принадлежат их авторам; здесь только конфигурация, патчи плагинов и обвязка развёртывания.

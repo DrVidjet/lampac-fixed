@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+#
+# Turnkey bootstrap for the lampac-fixed stack.
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/DrVidjet/lampac-fixed/main/install.sh | sudo bash
+#
+# Environment:
+#   INSTALL_DIR=/opt/lampac-fixed   where files are installed
+#   MEDIA_PATH=/mnt/media           host directory mounted as /mnt/media
+#   TZ=Europe/Samara                container timezone
+#
+set -euo pipefail
+
+REPO="${REPO:-DrVidjet/lampac-fixed}"
+BRANCH="${BRANCH:-main}"
+INSTALL_DIR="${INSTALL_DIR:-/opt/lampac-fixed}"
+MEDIA_PATH="${MEDIA_PATH:-/mnt/media}"
+TZ="${TZ:-Europe/Samara}"
+
+log()  { printf '\033[1;32m[lampac-fixed]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[lampac-fixed]\033[0m %s\n' "$*"; }
+die()  { printf '\033[1;31m[lampac-fixed]\033[0m %s\n' "$*" >&2; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || die "run as root (sudo bash install.sh)"
+
+# --- base dependencies -------------------------------------------------------
+if command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq curl ca-certificates tar python3 openssl >/dev/null
+fi
+for bin in curl tar python3; do
+  command -v "$bin" >/dev/null 2>&1 || die "missing dependency: $bin"
+done
+
+# --- docker ------------------------------------------------------------------
+if ! command -v docker >/dev/null 2>&1; then
+  log "Docker not found, installing via get.docker.com"
+  curl -fsSL https://get.docker.com | sh
+  systemctl enable --now docker
+fi
+
+if docker compose version >/dev/null 2>&1; then
+  COMPOSE=(docker compose)
+elif command -v docker-compose >/dev/null 2>&1; then
+  COMPOSE=(docker-compose)
+else
+  die "docker compose plugin not found"
+fi
+
+# --- download release tree ---------------------------------------------------
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+log "Downloading ${REPO}@${BRANCH}"
+curl -fsSL "https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz" \
+  | tar -xz -C "$TMP" --strip-components=1
+
+mkdir -p "$INSTALL_DIR"
+for item in docker-compose.yml nginx plugins overrides scripts; do
+  rm -rf "$INSTALL_DIR/$item"
+  cp -a "$TMP/$item" "$INSTALL_DIR/$item"
+done
+[ -f "$TMP/README.md" ] && cp -a "$TMP/README.md" "$INSTALL_DIR/README.md"
+
+# Keep an existing init.conf and secrets on re-run.
+if [ ! -f "$INSTALL_DIR/init.conf" ]; then
+  cp -a "$TMP/init.conf" "$INSTALL_DIR/init.conf"
+  FIRST_INSTALL=1
+else
+  FIRST_INSTALL=0
+fi
+
+# --- secrets -----------------------------------------------------------------
+rand_hex() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex "$1"
+  else
+    head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'
+  fi
+}
+
+read -r TOKEN TSPASS < <(python3 - "$INSTALL_DIR/init.conf" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+users = c.get("accsdb", {}).get("users") or [{}]
+print(users[0].get("id", ""), c.get("TorrServer", {}).get("defaultPasswd", ""))
+PY
+)
+
+[ -n "${TOKEN:-}" ] && [ "$TOKEN" != "__TOKEN__" ] || TOKEN="$(rand_hex 16)"
+[ -n "${TSPASS:-}" ] && [ "$TSPASS" != "__TORRSERVER_PASSWORD__" ] || TSPASS="$(rand_hex 8)"
+
+python3 - "$INSTALL_DIR/init.conf" "$TOKEN" "$TSPASS" <<'PY'
+import json, sys
+p, token, tspass = sys.argv[1:4]
+c = json.load(open(p, encoding="utf-8"))
+for u in c.get("accsdb", {}).get("users", []):
+    u["id"] = token
+c.setdefault("TorrServer", {})["defaultPasswd"] = tspass
+json.dump(c, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY
+
+# --- directories and permissions --------------------------------------------
+mkdir -p "$INSTALL_DIR"/data/{cache,database,ts,dlna,cloudflare,jackett}
+mkdir -p "$MEDIA_PATH/torrents"
+touch "$INSTALL_DIR/passwd"
+chown -R 1000:1000 "$INSTALL_DIR/data"
+chown 1000:1000 "$INSTALL_DIR/passwd"
+chmod 600 "$INSTALL_DIR/passwd"
+chown 1000:1000 "$MEDIA_PATH/torrents" 2>/dev/null || true
+
+cat > "$INSTALL_DIR/.env" <<EOF
+TZ=${TZ}
+MEDIA_PATH=${MEDIA_PATH}
+EOF
+
+# --- start -------------------------------------------------------------------
+cd "$INSTALL_DIR"
+log "Starting containers"
+"${COMPOSE[@]}" up -d
+
+log "Waiting for lampac on 127.0.0.1:9118"
+ready=0
+for _ in $(seq 1 90); do
+  code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9118/ || true)"
+  if [ "$code" != "000" ]; then ready=1; break; fi
+  sleep 2
+done
+[ "$ready" -eq 1 ] || warn "lampac did not answer in time; check: docker logs lampac"
+
+# --- TorrServer defaults -----------------------------------------------------
+python3 - "$TOKEN" <<'PY' || warn "TorrServer tuning skipped (will retry on next start)"
+import json, sys, time, urllib.parse, urllib.request
+token = sys.argv[1]
+url = "http://127.0.0.1:9118/ts/settings?token=" + urllib.parse.quote(token)
+
+def call(payload):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+cur = None
+for _ in range(60):
+    try:
+        cur = call({"action": "get"})
+        break
+    except Exception:
+        time.sleep(2)
+
+if cur:
+    cur.update({
+        "UseDisk": False,
+        "PreloadCache": 100,
+        "CacheSize": 134217728,
+        "TorrentsSavePath": "/mnt/media/torrents",
+        "ReaderReadAHead": 95,
+        "ConnectionsLimit": 25,
+    })
+    call({"action": "set", "sets": cur})
+PY
+
+IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+[ -n "${IP:-}" ] || IP="127.0.0.1"
+
+cat <<EOF
+
+$(printf '\033[1;32m')Готово.$(printf '\033[0m')
+
+Lampa web:            http://${IP}:8080
+Каталог установки:    ${INSTALL_DIR}
+accsdb токен:         ${TOKEN}
+TorrServer пароль:    ${TSPASS}
+
+Вход в Lampa: "Вход по паролю" -> токен выше.
+TorrServer: логин = токен, пароль = TorrServer пароль (если вводите вручную).
+
+Порты 9118/9085 наружу не публикуйте — используйте nginx на 8080.
+Смените токен/пароль в ${INSTALL_DIR}/init.conf, если нужно.
+EOF

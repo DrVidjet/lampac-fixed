@@ -1,0 +1,59 @@
+name: lampac-fixed
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  lampac:
+    image: ghcr.io/lampac-nextgen/lampac:latest
+    container_name: lampac
+    network_mode: host
+    restart: unless-stopped
+    shm_size: 1024mb
+    ulimits:
+      core: 0
+    environment:
+      TZ: ${TZ:-Europe/Samara}
+    volumes:
+      - ./init.conf:/lampac/init.conf
+      - ./passwd:/lampac/passwd
+      - ./data/cache:/lampac/cache
+      - ./data/database:/lampac/database
+      - ./data/ts:/lampac/data/ts
+      - ./data/dlna:/lampac/data/dlna
+      - ./data/cloudflare:/lampac/data/cloudflare
+      - ${MEDIA_PATH:-./media}:/mnt/media
+      - ./plugins/torrserver-plugins.js:/lampac/module/TorrServer/plugins.js:ro
+      - ./plugins/gst.js:/lampac/module/GStreamer/plugins/gst.js:ro
+      - ./overrides:/lampac/plugins/override:ro
+    logging: *default-logging
+
+  jackett:
+    image: lscr.io/linuxserver/jackett:latest
+    container_name: jackett
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      PUID: 0
+      PGID: 0
+      TZ: ${TZ:-Europe/Samara}
+      AUTO_UPDATE: "true"
+    volumes:
+      - ./data/jackett:/config
+      - ${MEDIA_PATH:-./media}/downloads:/downloads
+      - ${MEDIA_PATH:-./media}:/mnt/media
+    logging: *default-logging
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: lampac-fixed-nginx
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - lampac
+    logging: *default-logging
