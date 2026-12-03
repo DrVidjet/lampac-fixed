@@ -55,6 +55,7 @@ MEDIA_PATH=/mnt/media INSTALL_DIR=/opt/lampac-fixed \
 | Лишние источники | убраны «Shots», остались «Торренты», «Онлайн» и «Трейлеры» |
 | Трейлеры только с YouTube | источник RuTube: поиск + HLS через nginx-прокси + встроенный `Lampa.Player` |
 | Утечка доступа к TorrServer | accsdb-токен, `defaultPasswd`, Basic-auth, без публикации 9118/9085 |
+| Браузер падает с `details [manifestIncompatibleCodecsError] fatal [true]` | `hls-transcode` качает источник через внутренний origin, кодеки без `CODECS` определяет `ffprobe`, fail-open в оригинал убран |
 
 ## Состав
 
@@ -63,7 +64,10 @@ MEDIA_PATH=/mnt/media INSTALL_DIR=/opt/lampac-fixed \
 ├── docker-compose.yml
 ├── init.conf                 # шаблон, секреты подставляются установщиком
 ├── install.sh                # curl | sudo bash
-├── nginx/nginx.conf          # HTTP 8080 + RuTube-прокси
+├── nginx/
+│   ├── nginx.conf            # HTTP 8080 + RuTube-прокси + /hlsx/
+│   └── lampac-plugins/
+│       └── hlsx.js           # перехват .m3u8 -> /hlsx/play
 ├── overrides/
 │   ├── deny.js               # маскировка пароля
 │   └── lampainit.js          # RuTube-трейлеры, click rescue, platform fix
@@ -128,6 +132,18 @@ services:
       - ${MEDIA_PATH:-./media}:/mnt/media
     logging: *default-logging
 
+  hls-transcode:
+    build: ./hls-transcode
+    container_name: hls-transcode
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      LOCAL_ORIGIN: ${LOCAL_ORIGIN:-http://127.0.0.1:9118}
+      PUBLIC_HOSTS: ${PUBLIC_HOSTS:-}
+    volumes:
+      - ${MEDIA_PATH:-./media}/hls-cache:/cache
+    logging: *default-logging
+
   nginx:
     image: nginx:1.27-alpine
     container_name: lampac-fixed-nginx
@@ -135,6 +151,7 @@ services:
     restart: unless-stopped
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/lampac-plugins:/etc/nginx/lampac-plugins:ro
     depends_on:
       - lampac
     logging: *default-logging
@@ -180,13 +197,46 @@ docker compose up -d
 1. поставьте контейнер за существующий reverse proxy (nginx/Caddy) с Let's Encrypt;
 2. либо добавьте в `nginx/nginx.conf` `listen 443 ssl;` и смонтируйте сертификаты.
 
-При внешнем proxy обязательно продублируйте три location:
+При внешнем proxy обязательно продублируйте пять location:
 
 - `/rutube-api/` → `https://rutube.ru/api/`
 - `/rutube-master/` → `https://bl.rutube.ru/`
 - `~ ^/rutube-hls/(?<rhhost>[^/]+)/(?<rhpath>.*)$` → `https://$rhhost/$rhpath$is_args$args`
+- `/hlsx/` → `http://127.0.0.1:8090/` (`proxy_buffering off`)
+- `= /hlsx.js` → файл `nginx/lampac-plugins/hlsx.js`
 
-Иначе встроенный плеер RuTube-трейлеров не сможет получить HLS.
+Иначе встроенный плеер RuTube-трейлеров не сможет получить HLS, а `hlsx.js`
+не включится (он проверяет `/hlsx/health`) и HEVC/AC3 пойдут в браузер как есть.
+
+## HLS-транскодер и кодеки
+
+`hlsx.js` уводит любой `.m3u8` через `/hlsx/play`, а `hls-transcode` скачивает
+источник и при необходимости перекодирует в H.264/AAC.
+
+**Почему был `manifestIncompatibleCodecsError`.** Транскодер качал исходник по
+публичному адресу (`https://<домен>/...`). Внутри контейнера это имя нередко
+указывает на него самого (или на внутренний IP, где 443/8080 не слушают) —
+ffmpeg получал `Connection refused`, а при падении код отдавал оригинальный
+манифест (fail-open). В итоге `hls.js` получал HEVC/AC-3 и падал фатально:
+`details [manifestIncompatibleCodecsError] fatal [true]`. На Android TV,
+телефонах и Linux-плеерах тот же поток играл, поэтому проблема выглядела
+«виндовой».
+
+Теперь:
+
+- источник для `ffmpeg`/`ffprobe` переписывается на `LOCAL_ORIGIN`
+  (по умолчанию `http://127.0.0.1:9118`); публичный адрес используется только
+  для редиректа браузеру;
+- «свой» хост берётся из заголовка `Host` запроса `/play`, дополнительные алиасы
+  — `PUBLIC_HOSTS` (через запятую), например `PUBLIC_HOSTS=media.example.com`;
+- если в мастере нет `CODECS` (media playlist, progressive, `/ts/`), кодеки
+  определяет `ffprobe` по первым мегабайтам; passthrough только для
+  h264/aac/mp3, всё остальное транскодируется;
+- при падении ffmpeg отдаётся **502** и причина пишется в
+  `docker logs hls-transcode`, оригинал клиенту больше не подсовывается.
+
+Диагностика: `docker logs --tail 50 hls-transcode` и
+`${MEDIA_PATH}/hls-cache/<id>/ffmpeg.log`.
 
 ## TorrServer
 

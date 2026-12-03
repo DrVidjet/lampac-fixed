@@ -52,6 +52,9 @@ services:
     container_name: hls-transcode
     network_mode: host
     restart: unless-stopped
+    environment:
+      LOCAL_ORIGIN: ${LOCAL_ORIGIN:-http://127.0.0.1:9118}
+      PUBLIC_HOSTS: ${PUBLIC_HOSTS:-}
     volumes:
       - ${MEDIA_PATH:-./media}/hls-cache:/cache
     logging: *default-logging
@@ -63,6 +66,7 @@ services:
     restart: unless-stopped
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/lampac-plugins:/etc/nginx/lampac-plugins:ro
     depends_on:
       - lampac
     logging: *default-logging

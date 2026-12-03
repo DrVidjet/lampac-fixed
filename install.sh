@@ -112,6 +112,8 @@ chown 1000:1000 "$MEDIA_PATH/torrents" 2>/dev/null || true
 cat > "$INSTALL_DIR/.env" <<EOF
 TZ=${TZ}
 MEDIA_PATH=${MEDIA_PATH}
+LOCAL_ORIGIN=${LOCAL_ORIGIN:-http://127.0.0.1:9118}
+PUBLIC_HOSTS=${PUBLIC_HOSTS:-}
 EOF
 
 # --- start -------------------------------------------------------------------

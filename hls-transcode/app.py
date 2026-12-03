@@ -1,11 +1,25 @@
 #!/usr/bin/env python3
-"""HLS -> HLS transcoder: passthrough H.264/AAC, transcode HEVC/AC3 to H.264/AAC."""
+"""HLS -> HLS transcoder: passthrough H.264/AAC, transcode HEVC/AC3 to H.264/AAC.
+
+Правила отдачи:
+- источник всегда берём через внутренний origin (LOCAL_ORIGIN): публичное имя
+  (домен или IP:8080) внутри контейнера часто указывает на себя же, где 443/8080
+  никто не слушает, поэтому ffmpeg по публичному URL получал Connection refused;
+- хост «своего» сайта берём из заголовка Host запроса /play, дополнительные
+  алиасы можно перечислить в PUBLIC_HOSTS (через запятую);
+- если в мастере нет CODECS (media playlist, progressive, /ts/), кодеки
+  определяются через ffprobe, и только реально совместимый поток отдаётся как
+  есть (никакого слепого passthrough);
+- при падении ffmpeg отдаём 502, а не оригинал: раньше fail-open отдавал HEVC
+  в hls.js, из-за чего клиент падал с manifestIncompatibleCodecsError.
+"""
 import base64
 import hashlib
 import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -14,7 +28,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 CACHE = os.environ.get("CACHE", "/cache")
 PORT = int(os.environ.get("PORT", "8090"))
 JOBS = {}
-BAD_CODECS = re.compile(r"(hvc1|hev1|ac-3|ec-3|dtsc|dtsh|dtsl|dtse|dtsx)", re.I)
+
+# Внутренний origin lampac (контейнеры в network_mode: host -> 127.0.0.1).
+LOCAL_ORIGIN = os.environ.get("LOCAL_ORIGIN", "http://127.0.0.1:9118").rstrip("/")
+PUBLIC_HOSTS = {
+    h.strip().lower()
+    for h in os.environ.get("PUBLIC_HOSTS", "").split(",")
+    if h.strip()
+}
+
+SAFE_CODECS = re.compile(r"^(avc1|avc3|h264|mp4a|mp3)", re.I)
+PROBE_CACHE = {}
 
 
 def cleanup():
@@ -32,17 +56,65 @@ def cleanup():
             pass
 
 
+def local_url(url, request_host=""):
+    """Публичный адрес -> внутренний origin (схема/хост/порт)."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        hosts = set(PUBLIC_HOSTS)
+        if request_host:
+            hosts.add(request_host.split(":")[0].strip().lower())
+        if p.hostname and p.hostname.lower() in hosts:
+            base = urllib.parse.urlsplit(LOCAL_ORIGIN)
+            return urllib.parse.urlunsplit((base.scheme, base.netloc, p.path, p.query, p.fragment))
+    except Exception:
+        pass
+    return url
+
+
 def master_codecs(url):
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=10) as r:
             txt = r.read(300000).decode("utf-8", "ignore")
         return " ".join(re.findall(r'CODECS="([^"]+)"', txt, re.I))
-    except Exception:
+    except Exception as e:
+        print("master_codecs: %s: %s" % (e.__class__.__name__, e), file=sys.stderr, flush=True)
         return ""
 
 
-def start_job(url):
+def probe_codecs(url):
+    """ffprobe по первым мегабайтам: список codec_name потоков."""
+    key = hashlib.sha1(url.encode()).hexdigest()
+    if key in PROBE_CACHE:
+        return PROBE_CACHE[key]
+    names = []
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-probesize", "3M", "-analyzeduration", "3M",
+             "-show_entries", "stream=codec_name", "-of", "csv=p=0", url],
+            capture_output=True, text=True, timeout=40,
+        )
+        names = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    except Exception as e:
+        print("probe_codecs: %s: %s" % (e.__class__.__name__, e), file=sys.stderr, flush=True)
+        names = []
+    PROBE_CACHE[key] = names
+    return names
+
+
+def needs_transcode(src, codecs):
+    if codecs:
+        parts = [c for c in re.split(r"[,\s]+", codecs) if c]
+        return any(not SAFE_CODECS.match(c) for c in parts)
+    # CODECS нет: media playlist / progressive / /ts/ -> спрашиваем ffprobe.
+    names = probe_codecs(src)
+    if not names:
+        return True  # не смогли определить — безопаснее транскодировать
+    return any(not SAFE_CODECS.match(n) for n in names)
+
+
+def start_job(url, request_host=""):
+    src = local_url(url, request_host)
     jid = hashlib.sha1(url.encode()).hexdigest()[:16]
     d = os.path.join(CACHE, jid)
     os.makedirs(d, exist_ok=True)
@@ -53,7 +125,10 @@ def start_job(url):
         return jid
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "warning", "-y",
-        "-i", url,
+        "-user_agent", "Mozilla/5.0",
+        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+        "-i", src,
+        "-map", "0:v:0", "-map", "0:a:0?",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
         "-c:a", "aac", "-b:a", "160k",
         "-f", "hls", "-hls_time", "6", "-hls_list_size", "0",
@@ -85,6 +160,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Location", location)
         self.end_headers()
 
+    def fail(self, msg):
+        self.send_response(502)
+        self.cors()
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write((msg + "\n").encode())
+
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         if u.path == "/health":
@@ -108,15 +190,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.cors()
                 self.end_headers()
                 return
-            codecs = master_codecs(url)
-            if "/ts/" in url and not codecs:
-                self.redirect(url)
-                return
-            if codecs and not BAD_CODECS.search(codecs):
+            host = self.headers.get("Host", "")
+            src = local_url(url, host)
+            codecs = master_codecs(src)
+            if not needs_transcode(src, codecs):
                 self.redirect(url)
                 return
             cleanup()
-            jid = start_job(url)
+            jid = start_job(url, host)
             self.redirect("/hls/%s/index.m3u8" % jid)
             return
 
@@ -139,14 +220,19 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 job = JOBS.get(jid)
                 if job and job["proc"].poll() is not None and not os.path.exists(path):
-                    # ffmpeg упал — fail-open: отдаём оригинал
-                    self.redirect(job["url"])
+                    # ffmpeg упал: оригинал не отдаём — он несовместим по кодекам
+                    tail = ""
+                    try:
+                        with open(os.path.join(CACHE, jid, "ffmpeg.log"), "rb") as f:
+                            tail = f.read()[-400:].decode("utf-8", "ignore")
+                    except OSError:
+                        pass
+                    print("transcode failed %s: %s" % (jid, tail.replace("\n", " ")[:400]), file=sys.stderr, flush=True)
+                    self.fail("transcode failed")
                     return
                 time.sleep(0.5)
             if not os.path.exists(path):
-                self.send_response(503)
-                self.cors()
-                self.end_headers()
+                self.fail("transcode timeout")
                 return
             ctype = "application/vnd.apple.mpegurl" if name.endswith(".m3u8") else "video/mp2t"
             size = os.path.getsize(path)
