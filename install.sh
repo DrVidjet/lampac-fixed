@@ -56,7 +56,7 @@ curl -fsSL "https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz" \
   | tar -xz -C "$TMP" --strip-components=1
 
 mkdir -p "$INSTALL_DIR"
-for item in docker-compose.yml nginx plugins overrides scripts; do
+for item in docker-compose.yml nginx plugins overrides scripts hls-transcode; do
   rm -rf "$INSTALL_DIR/$item"
   cp -a "$TMP/$item" "$INSTALL_DIR/$item"
 done
@@ -102,7 +102,7 @@ PY
 
 # --- directories and permissions --------------------------------------------
 mkdir -p "$INSTALL_DIR"/data/{cache,database,ts,dlna,cloudflare,jackett}
-mkdir -p "$MEDIA_PATH/torrents"
+mkdir -p "$MEDIA_PATH/torrents" "$MEDIA_PATH/hls-cache"
 touch "$INSTALL_DIR/passwd"
 chown -R 1000:1000 "$INSTALL_DIR/data"
 chown 1000:1000 "$INSTALL_DIR/passwd"

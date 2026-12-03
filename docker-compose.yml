@@ -47,6 +47,15 @@ services:
       - ${MEDIA_PATH:-./media}:/mnt/media
     logging: *default-logging
 
+  hls-transcode:
+    build: ./hls-transcode
+    container_name: hls-transcode
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ${MEDIA_PATH:-./media}/hls-cache:/cache
+    logging: *default-logging
+
   nginx:
     image: nginx:1.27-alpine
     container_name: lampac-fixed-nginx

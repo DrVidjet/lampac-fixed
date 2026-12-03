@@ -5,7 +5,8 @@
 Это **не форк исходников** и не пересборка образа: репозиторий использует официальный образ `ghcr.io/lampac-nextgen/lampac:latest` и добавляет к нему:
 
 - проверенный `init.conf`;
-- патченные `ts.js` (TorrServer) и `gst.js` (GStreamer/AVI);
+- `ts.js` (TorrServer) и стоковый `gst.js` (GStreamer);
+- свой HLS-транскодер `hls-transcode` (GStreamer/ffmpeg: MKV/HEVC/AC3 → H.264/AAC);
 - override-плагины Lampa (`lampainit.js`, `deny.js`);
 - nginx с прокси RuTube;
 - `docker-compose.yml` и установщик.
@@ -43,14 +44,15 @@ MEDIA_PATH=/mnt/media INSTALL_DIR=/opt/lampac-fixed \
 |---|---|
 | TorrServer отдавал 401 из-за Basic-кред в `/ts.js` | патч `ts.js`: креды не подставляются при `accsdb=false`, чистятся устаревшие |
 | «Не удалось подключиться к TorrServer» | truthiness-проверка `Storage.get`, guard `stale.auth` |
-| AVI не играет | `gst.transcodeAVI=true` + патч `gst.js` |
+| AVI/HEVC/AC3 не играют | `gst.transcodeAVI/H265=true` + сервис `hls-transcode` |
 | Пароль в Lampa виден как текст | `password: true` + DOM-маскировка в `deny.js` |
 | Слепые зоны кликов мышью | `appReplace` для `canClick`/`noDubleClick` + runtime `platform=browser` + rescue скруглённых углов |
 | Тип навигации | по умолчанию «Пульт с мышкой» |
 | Заставка | по умолчанию «Природа» |
 | Буфер предзагрузки | по умолчанию выключен |
 | Android-плеер | по умолчанию встроенный плеер Lampa |
-| Лишние источники | убраны «Shots» и «Онлайн», остались «Торренты» и «Трейлеры» |
+| Браузер не играет MKV: «Видео не найдено или повреждено» | «Транскодирование» включено по умолчанию (`appReplace`: `torrserver_gts` → `true`), поток отдаётся как HLS |
+| Лишние источники | убраны «Shots», остались «Торренты», «Онлайн» и «Трейлеры» |
 | Трейлеры только с YouTube | источник RuTube: поиск + HLS через nginx-прокси + встроенный `Lampa.Player` |
 | Утечка доступа к TorrServer | accsdb-токен, `defaultPasswd`, Basic-auth, без публикации 9118/9085 |
 
@@ -66,8 +68,11 @@ MEDIA_PATH=/mnt/media INSTALL_DIR=/opt/lampac-fixed \
 │   ├── deny.js               # маскировка пароля
 │   └── lampainit.js          # RuTube-трейлеры, click rescue, platform fix
 ├── plugins/
-│   ├── gst.js                # GStreamer/AVI
+│   ├── gst.js                # GStreamer (стоковый из образа)
 │   └── torrserver-plugins.js # патченный ts.js
+├── hls-transcode/            # GStreamer/ffmpeg → HLS (порт 8090)
+│   ├── Dockerfile
+│   └── app.py
 └── scripts/update.sh
 ```
 
@@ -189,6 +194,18 @@ docker compose up -d
 - `TorrentsSavePath=/mnt/media/torrents` — остаётся на случай временного включения диска.
 - `PreloadCache=100`, `CacheSize=128 МБ`.
 - Отдельной кнопки «скачать на диск» нет: `&save` пишет торрент в БД, `/download/:size` — тест скорости.
+
+## Клиенты
+
+- **Браузеры (ПК/телефон).** Открыть адрес сервера → «Вход по паролю» → токен из установки.
+  Торренты играют через HLS‑транскод, дополнительно ничего настраивать не нужно.
+- **Android TV.** Если WebView не тянет HLS или нужные кодеки: поставить VLC, в Lampa
+  «Тип плеера для торрентов: Android», и **выключить** «Настройки → TorrServer → Транскодирование».
+  Тогда Lampa отдаёт VLC прямую ссылку `/ts/stream/...`, декодирует VLC.
+  При «Транскодирование = Да» Lampa использует собственный путь `/ts/gst/...`;
+  на части сборок Lampac он отвечает `502 gst-discoverer returned no stream info`,
+  и плеер падает с `manifestLoadError` — это лечится именно выключением транскодирования
+  на таком устройстве (серверный дефолт при этом остаётся «Да»).
 
 ## Обновление
 
