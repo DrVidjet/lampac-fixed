@@ -59,6 +59,45 @@ services:
       - ${MEDIA_PATH:-./media}/hls-cache:/cache
     logging: *default-logging
 
+  # --- optional local library (profile: localfilms) -------------------------
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: lampac-fixed-qbittorrent
+    profiles: ["localfilms"]
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      PUID: 0
+      PGID: 0
+      TZ: ${TZ:-Europe/Samara}
+      WEBUI_PORT: ${QBIT_WEBUI_PORT:-8081}
+    volumes:
+      - ./data/qbittorrent:/config
+      - ${MEDIA_PATH:-./media}:/mnt/media
+    logging: *default-logging
+
+  localfilms:
+    build: ./localfilms
+    container_name: lampac-fixed-localfilms
+    profiles: ["localfilms"]
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      - qbittorrent
+    environment:
+      TZ: ${TZ:-Europe/Samara}
+      MEDIA_ROOT: /mnt/media
+      LF_STATE_DIR: /state
+      LAMPAC_INIT: /lampac/init.conf
+      QBT_URL: http://127.0.0.1:${QBIT_WEBUI_PORT:-8081}
+      QBT_PASS_FILE: /state/qbt.pass
+      LF_PORT: ${LF_PORT:-8099}
+    volumes:
+      - ./init.conf:/lampac/init.conf:ro
+      - ./data/localfilms:/state
+      - ${MEDIA_PATH:-./media}:/mnt/media
+    logging: *default-logging
+
   nginx:
     image: nginx:1.27-alpine
     container_name: lampac-fixed-nginx

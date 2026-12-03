@@ -3,3 +3,5 @@ media/
 passwd
 .env
 *.bak-*
+.tmp/
+__pycache__/

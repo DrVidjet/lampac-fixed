@@ -17,11 +17,28 @@ INSTALL_DIR="${INSTALL_DIR:-/opt/lampac-fixed}"
 MEDIA_PATH="${MEDIA_PATH:-/mnt/media}"
 TZ="${TZ:-Europe/Samara}"
 
+# Optional local library: ask | yes | no (see README)
+LOCAL_LIBRARY="${LOCAL_LIBRARY:-}"
+QBIT_WEBUI_PORT="${QBIT_WEBUI_PORT:-8081}"
+QBIT_WEBUI_BIND="${QBIT_WEBUI_BIND:-0.0.0.0}"
+LF_PORT="${LF_PORT:-8099}"
+
 log()  { printf '\033[1;32m[lampac-fixed]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[lampac-fixed]\033[0m %s\n' "$*"; }
 die()  { printf '\033[1;31m[lampac-fixed]\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo bash install.sh)"
+
+# --- previous answers (re-run) ----------------------------------------------
+if [ -f "$INSTALL_DIR/.env" ]; then
+  _cli_local_library="${LOCAL_LIBRARY:-}"
+  set -a
+  # shellcheck disable=SC1090
+  . "$INSTALL_DIR/.env"
+  set +a
+  [ -n "$_cli_local_library" ] && LOCAL_LIBRARY="$_cli_local_library"
+fi
+LOCAL_LIBRARY="${LOCAL_LIBRARY:-ask}"
 
 # --- base dependencies -------------------------------------------------------
 if command -v apt-get >/dev/null 2>&1; then
@@ -56,7 +73,7 @@ curl -fsSL "https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz" \
   | tar -xz -C "$TMP" --strip-components=1
 
 mkdir -p "$INSTALL_DIR"
-for item in docker-compose.yml nginx plugins overrides scripts hls-transcode; do
+for item in docker-compose.yml nginx plugins overrides scripts hls-transcode localfilms; do
   rm -rf "$INSTALL_DIR/$item"
   cp -a "$TMP/$item" "$INSTALL_DIR/$item"
 done
@@ -109,17 +126,74 @@ chown 1000:1000 "$INSTALL_DIR/passwd"
 chmod 600 "$INSTALL_DIR/passwd"
 chown 1000:1000 "$MEDIA_PATH/torrents" 2>/dev/null || true
 
+# --- optional local library --------------------------------------------------
+if [ "$LOCAL_LIBRARY" = "ask" ]; then
+  if [ -r /dev/tty ]; then
+    printf '\033[1;36m[lampac-fixed]\033[0m Установить локальную медиатеку (qBittorrent + кнопки «Скачать»/«Локально» в Lampa)? [y/N] '
+    read -r _answer < /dev/tty || _answer=""
+    case "${_answer:-n}" in
+      [yY]*) LOCAL_LIBRARY=yes ;;
+      *)     LOCAL_LIBRARY=no ;;
+    esac
+  else
+    LOCAL_LIBRARY=no
+  fi
+fi
+
 cat > "$INSTALL_DIR/.env" <<EOF
 TZ=${TZ}
 MEDIA_PATH=${MEDIA_PATH}
 LOCAL_ORIGIN=${LOCAL_ORIGIN:-http://127.0.0.1:9118}
 PUBLIC_HOSTS=${PUBLIC_HOSTS:-}
+LOCAL_LIBRARY=${LOCAL_LIBRARY}
+QBIT_WEBUI_PORT=${QBIT_WEBUI_PORT}
+QBIT_WEBUI_BIND=${QBIT_WEBUI_BIND}
+LF_PORT=${LF_PORT}
 EOF
+
+PROFILE=()
+if [ "$LOCAL_LIBRARY" = "yes" ]; then
+  log "Local library enabled (qBittorrent + localfilms)"
+  mkdir -p "$MEDIA_PATH"/{films,serials,downloads/incomplete}
+  mkdir -p "$INSTALL_DIR/data/qbittorrent" "$INSTALL_DIR/data/localfilms"
+  python3 - "$INSTALL_DIR/init.conf" <<'PY'
+import json, sys
+p = sys.argv[1]
+c = json.load(open(p, encoding="utf-8"))
+plugins = c.setdefault("LampaWeb", {}).setdefault("customPlugins", [])
+url = "{localhost}/localfilms-boot.js"
+if not any((x or {}).get("url") == url for x in plugins):
+    plugins.append({"url": url, "status": 1,
+                    "name": "Локальная медиатека", "author": "local"})
+json.dump(c, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY
+  PROFILE=(--profile localfilms)
+else
+  # Не рекламируем клиентам выключенную функцию: убираем запись плагина.
+  python3 - "$INSTALL_DIR/init.conf" <<'PY'
+import json, sys
+p = sys.argv[1]
+try:
+    c = json.load(open(p, encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+plugins = c.get("LampaWeb", {}).get("customPlugins") or []
+keep = [x for x in plugins
+        if not str((x or {}).get("url", "")).endswith(("/localfilms-boot.js", "/localfilms.js"))]
+if len(keep) != len(plugins):
+    c["LampaWeb"]["customPlugins"] = keep
+    json.dump(c, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY
+fi
 
 # --- start -------------------------------------------------------------------
 cd "$INSTALL_DIR"
 log "Starting containers"
-"${COMPOSE[@]}" up -d
+if [ "${#PROFILE[@]}" -gt 0 ]; then
+  "${COMPOSE[@]}" "${PROFILE[@]}" up -d
+else
+  "${COMPOSE[@]}" up -d
+fi
 
 log "Waiting for lampac on 127.0.0.1:9118"
 ready=0
@@ -166,6 +240,17 @@ if cur:
     call({"action": "set", "sets": cur})
 PY
 
+# --- optional qBittorrent bootstrap -----------------------------------------
+if [ "$LOCAL_LIBRARY" = "yes" ]; then
+  log "Configuring qBittorrent"
+  python3 "$INSTALL_DIR/scripts/qbt-bootstrap.py" \
+    --url "http://127.0.0.1:${QBIT_WEBUI_PORT}" \
+    --container lampac-fixed-qbittorrent \
+    --password-file "$INSTALL_DIR/data/localfilms/qbt.pass" \
+    --bind "$QBIT_WEBUI_BIND" \
+    || warn "qBittorrent: автологин не удался, см. docker logs lampac-fixed-qbittorrent"
+fi
+
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 [ -n "${IP:-}" ] || IP="127.0.0.1"
 
@@ -184,3 +269,20 @@ TorrServer: логин = токен, пароль = TorrServer пароль (е�
 Порты 9118/9085 наружу не публикуйте — используйте nginx на 8080.
 Смените токен/пароль в ${INSTALL_DIR}/init.conf, если нужно.
 EOF
+
+if [ "$LOCAL_LIBRARY" = "yes" ]; then
+cat <<EOF
+
+$(printf '\033[1;32m')Локальная медиатека.$(printf '\033[0m')
+
+qBittorrent WebUI:    http://${IP}:${QBIT_WEBUI_PORT}  (логин admin, пароль в ${INSTALL_DIR}/data/localfilms/qbt.pass)
+Фильмы/сериалы:       ${MEDIA_PATH}/films и ${MEDIA_PATH}/serials
+Включить в Lampa:     Настройки -> Расширения -> «Локальная медиатека» -> перезапуск приложения
+EOF
+else
+cat <<EOF
+
+$(printf '\033[1;33m')Локальная медиатека не установлена.$(printf '\033[0m')
+Включить: LOCAL_LIBRARY=yes bash install.sh (или ответить y при переустановке)
+EOF
+fi

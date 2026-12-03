@@ -8,5 +8,19 @@ else
   COMPOSE=(docker-compose)
 fi
 
-"${COMPOSE[@]}" pull
-"${COMPOSE[@]}" up -d
+PROFILE=()
+if [ -f .env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . ./.env
+  set +a
+fi
+[ "${LOCAL_LIBRARY:-no}" = "yes" ] && PROFILE=(--profile localfilms)
+
+if [ "${#PROFILE[@]}" -gt 0 ]; then
+  "${COMPOSE[@]}" "${PROFILE[@]}" pull
+  "${COMPOSE[@]}" "${PROFILE[@]}" up -d
+else
+  "${COMPOSE[@]}" pull
+  "${COMPOSE[@]}" up -d
+fi
