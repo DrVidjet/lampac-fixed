@@ -35,6 +35,7 @@ QBT_PASS_FILE = os.environ.get("QBT_PASS_FILE", os.path.join(STATE_DIR, "qbt.pas
 FFMPEG = os.environ.get("LF_FFMPEG", "/opt/docker/localfilms/bin/ffmpeg")
 FFPROBE = os.environ.get("LF_FFPROBE", "/opt/docker/localfilms/bin/ffprobe")
 SAFE_MP4_AUDIO = {"aac", "mp3"}   # можно копировать в MP4 без перекодирования
+TEXT_SUBS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
 SAFE_VIDEO_COPY = {"h264", "av1"}
 META_NAME = ".localfilms.json"
 
@@ -652,10 +653,22 @@ def ffprobe_info(path):
             "title": tags.get("title") or "",
             "channels": x.get("channels") or 0,
         })
+    subtitles = []
+    for x in streams:
+        if x.get("codec_type") != "subtitle":
+            continue
+        tags = x.get("tags") or {}
+        subtitles.append({
+            "index": x.get("index"),
+            "codec": (x.get("codec_name") or "").lower(),
+            "lang": (tags.get("language") or "").lower(),
+            "title": tags.get("title") or "",
+        })
     info = {
         "video": (video.get("codec_name") or "").lower(),
         "duration": float((data.get("format") or {}).get("duration") or 0),
         "audios": audios,
+        "subtitles": subtitles,
     }
     _probe_cache[path] = (st.st_mtime, st.st_size, info)
     return info
@@ -727,6 +740,15 @@ def _convert_locked(path):
         else:
             cmd += [f"-c:a:{i}", "aac", f"-b:a:{i}", "192k",
                     f"-ac:a:{i}", "2"]
+
+    # текстовые субтитры сохраняем в MP4 как mov_text
+    text_subs = [x for x in (info.get("subtitles") or [])
+                 if x.get("codec") in TEXT_SUBS]
+    for sub in text_subs:
+        cmd += ["-map", f"0:{sub['index']}"]
+    if text_subs:
+        cmd += ["-c:s", "mov_text"]
+
     cmd += ["-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4", tmp]
     log_path = path + ".lfconv.log"
     try:
@@ -750,6 +772,21 @@ def _convert_locked(path):
             os.remove(path)
         except OSError:
             pass
+
+    # внешние .srt рядом с файлом (VLC подхватывает автоматически)
+    base = os.path.splitext(target)[0]
+    for i, sub in enumerate(text_subs):
+        lang = sub.get("lang") or ("s%d" % i)
+        out_srt = f"{base}.{lang}.srt"
+        try:
+            subprocess.run(
+                [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+                 "-i", target, "-map", f"0:{sub['index']}", "-c:s", "srt", out_srt],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=600,
+            )
+        except Exception as e:
+            log("subtitle extract failed:", os.path.basename(out_srt), repr(e))
     try:
         os.remove(log_path)
     except OSError:
