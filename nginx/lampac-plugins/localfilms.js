@@ -215,6 +215,28 @@
     applyVisibility(render, movie, isSerial(movie) ? 'serial' : 'film');
   }
 
+  function preparePlayback(rel, callback) {
+    var notified = false;
+    function check() {
+      getJson(apiUrl('/prepare', { p: rel }), function (json) {
+        if (!json) return callback(null);
+        if (json.ready) {
+          return callback(json.url ? location.origin + json.url : playUrl(rel));
+        }
+        if (json.reason === 'error') {
+          Lampa.Noty.show('Не удалось подготовить звук: ' + (json.error || ''), { time: 5000 });
+          return callback(null);
+        }
+        if (!notified) {
+          notified = true;
+          Lampa.Noty.show('Готовлю звук (AC3 → AAC)…', { time: 4000 });
+        }
+        setTimeout(check, 3000);
+      });
+    }
+    check();
+  }
+
   function playLocal(movie, kind) {
     getJson(apiUrl('/find', {
       kind: kind,
@@ -229,10 +251,9 @@
       }
       var item = json.item;
       if (kind === 'film') {
-        Lampa.Player.play({
-          url: playUrl(item.path),
-          title: item.title,
-          card: movie
+        preparePlayback(item.path, function (url) {
+          if (!url) return;
+          Lampa.Player.play({ url: url, title: item.title, card: movie });
         });
         return;
       }
@@ -251,9 +272,30 @@
           season: e.season,
           episode: e.episode,
           url: playUrl(e.path),
+          path: e.path,
           card: movie
         };
       });
+
+      function playAt(index) {
+        var sel = items[index];
+        if (!sel) return;
+        preparePlayback(sel.path, function (url) {
+          if (!url) return;
+          sel.url = url;
+          Lampa.Player.play({ url: url, title: sel.title, card: movie, playlist: items });
+          Lampa.Player.playlist(items);
+          if (items[index + 1]) {
+            preparePlayback(items[index + 1].path, function (next) {
+              if (next) {
+                items[index + 1].url = next;
+                try { Lampa.Player.playlist(items); } catch (e) {}
+              }
+            });
+          }
+        });
+      }
+
       var enabled = Lampa.Controller.enabled().name;
       Lampa.Select.show({
         title: item.title,
@@ -261,12 +303,7 @@
         onBack: function () { Lampa.Controller.toggle(enabled); },
         onSelect: function (sel) {
           Lampa.Controller.toggle(enabled);
-          Lampa.Player.play({
-            url: sel.url,
-            title: sel.title,
-            card: movie,
-            playlist: items
-          });
+          playAt(items.indexOf(sel));
         }
       });
     });

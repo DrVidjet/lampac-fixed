@@ -5,11 +5,13 @@
 Авторизация: ?uid=<accsdb id из init.conf> или заголовок X-Uid.
 """
 
+import hashlib
 import json
 import mimetypes
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -30,6 +32,11 @@ QBT = os.environ.get("QBT_URL", "http://127.0.0.1:8080").rstrip("/")
 QBT_TAG = "localfilms"
 PORT = int(os.environ.get("LF_PORT", "8099"))
 QBT_PASS_FILE = os.environ.get("QBT_PASS_FILE", os.path.join(STATE_DIR, "qbt.pass"))
+FFMPEG = os.environ.get("LF_FFMPEG", "/opt/docker/localfilms/bin/ffmpeg")
+FFPROBE = os.environ.get("LF_FFPROBE", "/opt/docker/localfilms/bin/ffprobe")
+CACHE_DIR = os.path.join(BASE, ".lf-cache")
+SAFE_AUDIO = {"aac", "mp3", "opus", "vorbis"}
+SAFE_VIDEO_COPY = {"h264", "av1"}
 META_NAME = ".localfilms.json"
 
 VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".ts", ".m2ts", ".mpg", ".mpeg", ".wmv", ".flv"}
@@ -486,6 +493,10 @@ def worker():
                 save_state()
         except Exception as e:
             log("worker error:", repr(e))
+        try:
+            cleanup_cache()
+        except Exception:
+            pass
         time.sleep(10)
 
 
@@ -592,6 +603,163 @@ def find_item(kind, tmdb, title, original, year):
         if score > best_score:
             best, best_score = it, score
     return best if best_score >= 60 else None
+
+
+# ---------------------------------------------------------------- prepare (AC3 -> AAC)
+
+_probe_cache = {}
+_prep_lock = threading.Lock()
+_prep = {}
+
+
+def ffprobe_info(path):
+    st = os.stat(path)
+    cached = _probe_cache.get(path)
+    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        raw = subprocess.run(
+            [FFPROBE, "-v", "error", "-print_format", "json",
+             "-show_format", "-show_streams", path],
+            capture_output=True, timeout=90,
+        ).stdout
+        data = json.loads(raw or b"{}")
+    except Exception as e:
+        log("ffprobe failed:", e)
+        data = {}
+    streams = data.get("streams") or []
+    video = next((x for x in streams if x.get("codec_type") == "video"), {})
+    audios = []
+    for x in streams:
+        if x.get("codec_type") != "audio":
+            continue
+        tags = x.get("tags") or {}
+        audios.append({
+            "index": x.get("index"),
+            "codec": (x.get("codec_name") or "").lower(),
+            "lang": (tags.get("language") or "").lower(),
+            "title": tags.get("title") or "",
+            "channels": x.get("channels") or 0,
+        })
+    info = {
+        "video": (video.get("codec_name") or "").lower(),
+        "duration": float((data.get("format") or {}).get("duration") or 0),
+        "audios": audios,
+    }
+    _probe_cache[path] = (st.st_mtime, st.st_size, info)
+    return info
+
+
+def pick_audio(info):
+    audios = info.get("audios") or []
+    if not audios:
+        return None
+    for a in audios:
+        if a.get("lang") in ("rus", "ru"):
+            return a
+    return audios[0]
+
+
+def needs_audio_fix(info):
+    audio = pick_audio(info)
+    if not audio or info.get("video") not in SAFE_VIDEO_COPY:
+        return False
+    return audio.get("codec") not in SAFE_AUDIO
+
+
+def prepare_media(rel, path):
+    info = ffprobe_info(path)
+    audio = pick_audio(info)
+    if not info.get("video") or not audio or not needs_audio_fix(info):
+        return {"ready": True, "url": "/localfilms/play?p=" + urllib.parse.quote(rel),
+                "reason": "direct"}
+
+    st = os.stat(path)
+    key = hashlib.sha1(
+        f"{path}|{st.st_mtime_ns}|{st.st_size}|{audio['index']}".encode("utf-8")
+    ).hexdigest()[:24]
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    out = os.path.join(CACHE_DIR, key + ".mp4")
+    if os.path.exists(out) and os.path.getsize(out) > 0 and \
+       os.path.getmtime(out) >= os.path.getmtime(path):
+        return {"ready": True,
+                "url": "/localfilms/play?p=" + urllib.parse.quote(rel_to_base(out)),
+                "reason": "cached", "audio": audio, "video": info.get("video")}
+
+    with _prep_lock:
+        job = _prep.get(key) or {}
+        proc = job.get("proc")
+        if proc is not None and proc.poll() is None:
+            return {"ready": False, "reason": "converting", "audio": audio}
+        if job.get("error") and job.get("ts", 0) > time.time() - 60:
+            return {"ready": False, "reason": "error", "error": job["error"],
+                    "audio": audio}
+
+        running = 0
+        for j in _prep.values():
+            pr = j.get("proc")
+            if pr is not None and pr.poll() is None:
+                running += 1
+        if running >= 1:
+            return {"ready": False, "reason": "queued", "audio": audio}
+
+        tmp = out + ".part.mp4"
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        cmd = [
+            FFMPEG, "-hide_banner", "-loglevel", "warning", "-y",
+            "-i", path,
+            "-map", "0:v:0", "-map", f"0:{audio['index']}",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+            "-movflags", "+faststart", tmp,
+        ]
+        log_path = out + ".log"
+        logf = open(log_path, "wb")
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=logf)
+        except Exception as e:
+            logf.close()
+            return {"ready": False, "reason": "error", "error": str(e)}
+        finally:
+            try:
+                logf.close()
+            except Exception:
+                pass
+        _prep[key] = {"proc": proc, "out": out, "tmp": tmp,
+                      "started": time.time(), "error": None}
+
+        def waiter():
+            rc = proc.wait()
+            with _prep_lock:
+                if rc == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+                    try:
+                        os.replace(tmp, out)
+                        _prep[key] = {"proc": None, "ts": time.time()}
+                    except Exception as e:
+                        _prep[key] = {"proc": None, "error": str(e),
+                                      "ts": time.time()}
+                else:
+                    _prep[key] = {"proc": None, "error": f"ffmpeg rc={rc}",
+                                  "ts": time.time()}
+            _probe_cache.pop(path, None)
+
+        threading.Thread(target=waiter, daemon=True).start()
+    return {"ready": False, "reason": "converting", "audio": audio}
+
+
+def cleanup_cache(days=30):
+    if not os.path.isdir(CACHE_DIR):
+        return
+    limit = time.time() - days * 86400
+    for name in os.listdir(CACHE_DIR):
+        full = os.path.join(CACHE_DIR, name)
+        try:
+            if os.path.isfile(full) and os.path.getmtime(full) < limit:
+                os.remove(full)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------- HTTP
@@ -723,6 +891,13 @@ class Handler(BaseHTTPRequestHandler):
                 _scan_cache["ts"] = 0
                 return self.send_json({"ok": True})
 
+            if path == "/localfilms/api/prepare":
+                rel = (q.get("p") or [""])[0]
+                full = self.resolve_media(rel)
+                if not full:
+                    return self.send_json({"ready": False, "reason": "not found"}, 404)
+                return self.send_json(prepare_media(rel, full))
+
             if path == "/localfilms/api/downloads":
                 items = []
                 for t in qbt_torrents():
@@ -765,6 +940,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
         full = os.path.realpath(os.path.join(BASE, rel))
         allowed = [os.path.realpath(r) + os.sep for r in SCAN_ROOTS]
+        allowed.append(os.path.realpath(CACHE_DIR) + os.sep)
         if not any(full.startswith(a) for a in allowed):
             return None
         if not os.path.isfile(full):
@@ -822,6 +998,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     os.makedirs(ROOTS["film"], exist_ok=True)
     os.makedirs(ROOTS["serial"], exist_ok=True)
+    os.makedirs(CACHE_DIR, exist_ok=True)
     load_state()
     qbt_login_if_needed()
     threading.Thread(target=worker, daemon=True).start()

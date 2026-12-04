@@ -92,6 +92,8 @@ services:
       QBT_URL: http://127.0.0.1:${QBIT_WEBUI_PORT:-8081}
       QBT_PASS_FILE: /state/qbt.pass
       LF_PORT: ${LF_PORT:-8099}
+      LF_FFMPEG: /usr/bin/ffmpeg
+      LF_FFPROBE: /usr/bin/ffprobe
     volumes:
       - ./init.conf:/lampac/init.conf:ro
       - ./data/localfilms:/state
