@@ -1037,6 +1037,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def stream_file(self, full):
         size = os.path.getsize(full)
+        log("play:", self.client_address[0], "range=" + str(self.headers.get("Range")),
+            "size=" + str(size))
         start, end = 0, size - 1
         code = 200
         rng = self.headers.get("Range")
@@ -1068,6 +1070,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "HEAD":
             return
         remaining = end - start + 1
+        sent = 0
         try:
             with open(full, "rb") as f:
                 f.seek(start)
@@ -1076,9 +1079,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+                    sent += len(chunk)
                     remaining -= len(chunk)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError) as e:
+            log("play aborted:", type(e).__name__, "sent=" + str(sent))
+        log("play done:", "sent=" + str(sent), "of=" + str(end - start + 1))
 
 
 def main():

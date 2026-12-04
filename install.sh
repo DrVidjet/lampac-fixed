@@ -117,6 +117,19 @@ c.setdefault("TorrServer", {})["defaultPasswd"] = tspass
 json.dump(c, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 PY
 
+# --- sleep-resume plugin (общий для всех источников) --------------------------
+python3 - "$INSTALL_DIR/init.conf" <<'PY'
+import json, sys
+p = sys.argv[1]
+c = json.load(open(p, encoding="utf-8"))
+plugins = c.setdefault("LampaWeb", {}).setdefault("customPlugins", [])
+url = "{localhost}/resume.js"
+if not any((x or {}).get("url") == url for x in plugins):
+    plugins.append({"url": url, "status": 1,
+                    "name": "Продолжение после сна", "author": "local"})
+json.dump(c, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+PY
+
 # --- directories and permissions --------------------------------------------
 mkdir -p "$INSTALL_DIR"/data/{cache,database,ts,dlna,cloudflare,jackett}
 mkdir -p "$MEDIA_PATH/torrents" "$MEDIA_PATH/hls-cache"
