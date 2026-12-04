@@ -34,7 +34,7 @@ PORT = int(os.environ.get("LF_PORT", "8099"))
 QBT_PASS_FILE = os.environ.get("QBT_PASS_FILE", os.path.join(STATE_DIR, "qbt.pass"))
 FFMPEG = os.environ.get("LF_FFMPEG", "/opt/docker/localfilms/bin/ffmpeg")
 FFPROBE = os.environ.get("LF_FFPROBE", "/opt/docker/localfilms/bin/ffprobe")
-SAFE_AUDIO = {"aac", "mp3", "opus", "vorbis"}
+SAFE_MP4_AUDIO = {"aac", "mp3"}   # можно копировать в MP4 без перекодирования
 SAFE_VIDEO_COPY = {"h264", "av1"}
 META_NAME = ".localfilms.json"
 
@@ -672,10 +672,11 @@ def pick_audio(info):
 
 
 def needs_audio_fix(info):
-    audio = pick_audio(info)
-    if not audio or info.get("video") not in SAFE_VIDEO_COPY:
+    audios = info.get("audios") or []
+    if not audios or info.get("video") not in SAFE_VIDEO_COPY:
         return False
-    return audio.get("codec") not in SAFE_AUDIO
+    # перекодируем, если хотя бы одна дорожка не подходит для MP4
+    return any(a.get("codec") not in SAFE_MP4_AUDIO for a in audios)
 
 
 def conversion_target(path):
@@ -698,8 +699,8 @@ def _convert_locked(path):
     if not path or not os.path.isfile(path):
         return path
     info = ffprobe_info(path)
-    audio = pick_audio(info)
-    if not audio or not needs_audio_fix(info):
+    audios = info.get("audios") or []
+    if not audios or not needs_audio_fix(info):
         return path
 
     target = conversion_target(path)
@@ -713,13 +714,20 @@ def _convert_locked(path):
         return target
 
     tmp = path + ".lfpart"
+    # Сохраняем ВСЕ аудиодорожки: совместимые копируем, остальные -> AAC.
     cmd = [
         FFMPEG, "-hide_banner", "-loglevel", "warning", "-y",
         "-i", path,
-        "-map", "0:v:0", "-map", f"0:{audio['index']}",
-        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ac", "2",
-        "-movflags", "+faststart", "-f", "mp4", tmp,
+        "-map", "0:v:0", "-map", "0:a",
+        "-c:v", "copy",
     ]
+    for i, a in enumerate(audios):
+        if a.get("codec") in SAFE_MP4_AUDIO:
+            cmd += [f"-c:a:{i}", "copy"]
+        else:
+            cmd += [f"-c:a:{i}", "aac", f"-b:a:{i}", "192k",
+                    f"-ac:a:{i}", "2"]
+    cmd += ["-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4", tmp]
     log_path = path + ".lfconv.log"
     try:
         with open(log_path, "wb") as logf:
