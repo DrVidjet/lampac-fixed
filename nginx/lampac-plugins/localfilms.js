@@ -221,7 +221,9 @@
       getJson(apiUrl('/prepare', { p: rel }), function (json) {
         if (!json) return callback(null);
         if (json.ready) {
-          return callback(json.url ? location.origin + json.url : playUrl(rel));
+          return callback(json.url
+            ? location.origin + json.url + '&uid=' + encodeURIComponent(uid())
+            : playUrl(rel));
         }
         if (json.reason === 'error') {
           Lampa.Noty.show('Не удалось подготовить звук: ' + (json.error || ''), { time: 5000 });
