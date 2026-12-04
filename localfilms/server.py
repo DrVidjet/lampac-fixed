@@ -34,7 +34,6 @@ PORT = int(os.environ.get("LF_PORT", "8099"))
 QBT_PASS_FILE = os.environ.get("QBT_PASS_FILE", os.path.join(STATE_DIR, "qbt.pass"))
 FFMPEG = os.environ.get("LF_FFMPEG", "/opt/docker/localfilms/bin/ffmpeg")
 FFPROBE = os.environ.get("LF_FFPROBE", "/opt/docker/localfilms/bin/ffprobe")
-CACHE_DIR = os.path.join(BASE, ".lf-cache")
 SAFE_AUDIO = {"aac", "mp3", "opus", "vorbis"}
 SAFE_VIDEO_COPY = {"h264", "av1"}
 META_NAME = ".localfilms.json"
@@ -450,6 +449,17 @@ def finish_torrent(t, meta):
     move_into(content, base, kind)
     meta = dict(meta, hash=hash_)
     write_meta(base, meta)
+
+    def convert_folder(folder):
+        for item in collect_files(folder):
+            if not is_video(item):
+                continue
+            try:
+                convert_blocking(item)
+            except Exception as e:
+                log("convert error:", repr(e))
+    threading.Thread(target=convert_folder, args=(base,), daemon=True).start()
+
     try:
         qbt("/api/v2/torrents/delete", {"hashes": hash_, "deleteFiles": "false"})
     except Exception as e:
@@ -494,7 +504,7 @@ def worker():
         except Exception as e:
             log("worker error:", repr(e))
         try:
-            cleanup_cache()
+            cleanup_parts()
         except Exception:
             pass
         time.sleep(10)
@@ -605,11 +615,12 @@ def find_item(kind, tmdb, title, original, year):
     return best if best_score >= 60 else None
 
 
-# ---------------------------------------------------------------- prepare (AC3 -> AAC)
+# ---------------------------------------------------------------- audio (AC3 -> AAC)
 
 _probe_cache = {}
-_prep_lock = threading.Lock()
-_prep = {}
+_convert_mutex = threading.Lock()      # один ffmpeg за раз
+_conv_map = {}                         # старый путь -> новый путь после конвертации
+_convert_fail = {}                     # путь -> (время, код ошибки)
 
 
 def ffprobe_info(path):
@@ -667,101 +678,170 @@ def needs_audio_fix(info):
     return audio.get("codec") not in SAFE_AUDIO
 
 
-def prepare_media(rel, path):
+def conversion_target(path):
+    base, ext = os.path.splitext(path)
+    return path if ext.lower() == ".mp4" else base + ".mp4"
+
+
+def cache_key(path, audio):
+    st = os.stat(path)
+    raw = f"{path}|{st.st_mtime_ns}|{st.st_size}|{audio['index']}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _convert_locked(path):
+    """Перекодирует только звук в AAC и заменяет исходный файл.
+
+    Дубликатов не остаётся: .mkv заменяется на .mp4, старая версия удаляется.
+    Вызывать под _convert_mutex.
+    """
+    if not path or not os.path.isfile(path):
+        return path
     info = ffprobe_info(path)
     audio = pick_audio(info)
-    if not info.get("video") or not audio or not needs_audio_fix(info):
-        return {"ready": True, "url": "/localfilms/play?p=" + urllib.parse.quote(rel),
-                "reason": "direct"}
+    if not audio or not needs_audio_fix(info):
+        return path
 
-    st = os.stat(path)
-    key = hashlib.sha1(
-        f"{path}|{st.st_mtime_ns}|{st.st_size}|{audio['index']}".encode("utf-8")
-    ).hexdigest()[:24]
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    out = os.path.join(CACHE_DIR, key + ".mp4")
-    if os.path.exists(out) and os.path.getsize(out) > 0 and \
-       os.path.getmtime(out) >= os.path.getmtime(path):
-        return {"ready": True,
-                "url": "/localfilms/play?p=" + urllib.parse.quote(rel_to_base(out)),
-                "reason": "cached", "audio": audio, "video": info.get("video")}
+    target = conversion_target(path)
+    if target != path and os.path.exists(target):
+        # уже есть правильная версия — исходник убираем
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        _conv_map[path] = target
+        return target
 
-    with _prep_lock:
-        job = _prep.get(key) or {}
-        proc = job.get("proc")
-        if proc is not None and proc.poll() is None:
-            return {"ready": False, "reason": "converting", "audio": audio}
-        if job.get("error") and job.get("ts", 0) > time.time() - 60:
-            return {"ready": False, "reason": "error", "error": job["error"],
-                    "audio": audio}
-
-        running = 0
-        for j in _prep.values():
-            pr = j.get("proc")
-            if pr is not None and pr.poll() is None:
-                running += 1
-        if running >= 1:
-            return {"ready": False, "reason": "queued", "audio": audio}
-
-        tmp = out + ".part.mp4"
+    tmp = path + ".lfpart"
+    cmd = [
+        FFMPEG, "-hide_banner", "-loglevel", "warning", "-y",
+        "-i", path,
+        "-map", "0:v:0", "-map", f"0:{audio['index']}",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+        "-movflags", "+faststart", "-f", "mp4", tmp,
+    ]
+    log_path = path + ".lfconv.log"
+    try:
+        with open(log_path, "wb") as logf:
+            rc = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                                stderr=logf, timeout=6 * 3600).returncode
+    except Exception as e:
+        log("convert failed:", path, repr(e))
+        rc = -1
+    if rc != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) < 1024:
+        log("convert failed:", os.path.basename(path), "rc=", rc)
+        _convert_fail[path] = (time.time(), rc)
         try:
             os.remove(tmp)
         except OSError:
             pass
-        cmd = [
-            FFMPEG, "-hide_banner", "-loglevel", "warning", "-y",
-            "-i", path,
-            "-map", "0:v:0", "-map", f"0:{audio['index']}",
-            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ac", "2",
-            "-movflags", "+faststart", tmp,
-        ]
-        log_path = out + ".log"
-        logf = open(log_path, "wb")
+        return path
+    os.replace(tmp, target)
+    if target != path:
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=logf)
-        except Exception as e:
-            logf.close()
-            return {"ready": False, "reason": "error", "error": str(e)}
-        finally:
-            try:
-                logf.close()
-            except Exception:
-                pass
-        _prep[key] = {"proc": proc, "out": out, "tmp": tmp,
-                      "started": time.time(), "error": None}
+            os.remove(path)
+        except OSError:
+            pass
+    try:
+        os.remove(log_path)
+    except OSError:
+        pass
+    _conv_map[path] = target
+    _convert_fail.pop(path, None)
+    _probe_cache.pop(path, None)
+    log("audio converted:", rel_to_base(target))
+    return target
 
-        def waiter():
-            rc = proc.wait()
-            with _prep_lock:
-                if rc == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
-                    try:
-                        os.replace(tmp, out)
-                        _prep[key] = {"proc": None, "ts": time.time()}
-                    except Exception as e:
-                        _prep[key] = {"proc": None, "error": str(e),
-                                      "ts": time.time()}
-                else:
-                    _prep[key] = {"proc": None, "error": f"ffmpeg rc={rc}",
-                                  "ts": time.time()}
-            _probe_cache.pop(path, None)
 
-        threading.Thread(target=waiter, daemon=True).start()
+def _convert_async(path):
+    try:
+        _convert_locked(path)
+    finally:
+        _convert_mutex.release()
+
+
+def convert_blocking(path):
+    _convert_mutex.acquire()
+    try:
+        return _convert_locked(path)
+    finally:
+        _convert_mutex.release()
+
+
+def _play_rel(path):
+    return "/localfilms/play?p=" + urllib.parse.quote(rel_to_base(path))
+
+
+def prepare_media(rel, path):
+    if not os.path.isfile(path):
+        new = _conv_map.get(path)
+        if new and os.path.isfile(new):
+            return {"ready": True, "url": _play_rel(new), "reason": "converted"}
+        return {"ready": False, "reason": "not found"}
+
+    info = ffprobe_info(path)
+    audio = pick_audio(info)
+    if not info.get("video") or not audio or not needs_audio_fix(info):
+        return {"ready": True, "url": _play_rel(path), "reason": "direct"}
+
+    failed = _convert_fail.get(path)
+    if failed and time.time() - failed[0] < 120:
+        return {"ready": False, "reason": "error",
+                "error": f"ffmpeg rc={failed[1]}"}
+
+    if not _convert_mutex.acquire(blocking=False):
+        return {"ready": False, "reason": "queued", "audio": audio}
+    threading.Thread(target=_convert_async, args=(path,), daemon=True).start()
     return {"ready": False, "reason": "converting", "audio": audio}
 
 
-def cleanup_cache(days=30):
-    if not os.path.isdir(CACHE_DIR):
-        return
+def cleanup_parts(days=2):
     limit = time.time() - days * 86400
-    for name in os.listdir(CACHE_DIR):
-        full = os.path.join(CACHE_DIR, name)
-        try:
-            if os.path.isfile(full) and os.path.getmtime(full) < limit:
-                os.remove(full)
-        except OSError:
-            pass
+    for root in SCAN_ROOTS:
+        for dirpath, _dirs, files in os.walk(root):
+            for name in files:
+                if not name.endswith((".lfpart", ".lfconv.log")):
+                    continue
+                full = os.path.join(dirpath, name)
+                try:
+                    if os.path.getmtime(full) < limit:
+                        os.remove(full)
+                except OSError:
+                    pass
 
 
+def migrate_legacy_cache():
+    """Переносит старый .lf-cache в библиотеку (без дубликатов)."""
+    legacy = os.path.join(BASE, ".lf-cache")
+    if not os.path.isdir(legacy):
+        return
+    try:
+        for root in SCAN_ROOTS:
+            for dirpath, _dirs, files in os.walk(root):
+                for name in files:
+                    path = os.path.join(dirpath, name)
+                    if not is_video(path):
+                        continue
+                    try:
+                        info = ffprobe_info(path)
+                        audio = pick_audio(info)
+                        if not audio:
+                            continue
+                        cached = os.path.join(legacy, cache_key(path, audio) + ".mp4")
+                        if not os.path.exists(cached) or os.path.getsize(cached) == 0:
+                            continue
+                        target = conversion_target(path)
+                        os.replace(cached, target)
+                        if target != path:
+                            os.remove(path)
+                        _conv_map[path] = target
+                    except Exception:
+                        continue
+    finally:
+        shutil.rmtree(legacy, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- HTTP
 # ---------------------------------------------------------------- HTTP
 
 
@@ -895,6 +975,13 @@ class Handler(BaseHTTPRequestHandler):
                 rel = (q.get("p") or [""])[0]
                 full = self.resolve_media(rel)
                 if not full:
+                    # клиент мог запросить файл до конвертации (.mkv -> .mp4)
+                    alt = _conv_map.get(os.path.join(BASE, rel))
+                    if alt and os.path.isfile(alt) and \
+                       os.path.splitext(alt)[1].lower() in ALLOWED_EXT:
+                        full = alt
+                        rel = rel_to_base(alt)
+                if not full:
                     return self.send_json({"ready": False, "reason": "not found"}, 404)
                 return self.send_json(prepare_media(rel, full))
 
@@ -940,7 +1027,6 @@ class Handler(BaseHTTPRequestHandler):
             return None
         full = os.path.realpath(os.path.join(BASE, rel))
         allowed = [os.path.realpath(r) + os.sep for r in SCAN_ROOTS]
-        allowed.append(os.path.realpath(CACHE_DIR) + os.sep)
         if not any(full.startswith(a) for a in allowed):
             return None
         if not os.path.isfile(full):
@@ -998,9 +1084,9 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     os.makedirs(ROOTS["film"], exist_ok=True)
     os.makedirs(ROOTS["serial"], exist_ok=True)
-    os.makedirs(CACHE_DIR, exist_ok=True)
     load_state()
     qbt_login_if_needed()
+    threading.Thread(target=migrate_legacy_cache, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
