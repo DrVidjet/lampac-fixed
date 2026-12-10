@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stack:
+    name: Развернуть стек и проверить
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Docker
+        run: |
+          docker version
+          docker compose version
+
+      - name: Подготовка окружения
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl openssl python3 ffmpeg >/dev/null
+          bash scripts/ci-prepare.sh
+          chmod +x scripts/ci-wait.sh scripts/ci-smoke.sh
+
+      - name: Запуск стека
+        run: docker compose --profile localfilms up -d --build
+
+      - name: Ожидание сервисов
+        run: bash scripts/ci-wait.sh
+
+      - name: Smoke-проверки
+        run: bash scripts/ci-smoke.sh
+
+      - name: Скриншоты
+        if: always()
+        run: |
+          npm init -y >/dev/null 2>&1 || true
+          npm i --no-audit --no-fund playwright@1.49.0
+          npx playwright install --with-deps chromium
+          node scripts/ci-screenshot.mjs
+
+      - name: Логи контейнеров
+        if: always()
+        run: |
+          mkdir -p artifacts
+          docker compose --profile localfilms ps > artifacts/compose-ps.txt 2>&1 || true
+          docker compose --profile localfilms logs --no-color > artifacts/compose.log 2>&1 || true
+          docker logs lampac > artifacts/lampac.log 2>&1 || true
+          docker logs hls-transcode > artifacts/hls-transcode.log 2>&1 || true
+          docker logs lampac-fixed-localfilms > artifacts/localfilms.log 2>&1 || true
+
+      - name: Артефакты
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stack-report
+          path: artifacts/
+          retention-days: 14
+
+      - name: Остановка
+        if: always()
+        run: docker compose --profile localfilms down -v
