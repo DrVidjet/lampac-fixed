@@ -8,7 +8,8 @@
 - `ts.js` (TorrServer) и стоковый `gst.js` (GStreamer);
 - свой HLS-транскодер `hls-transcode` (GStreamer/ffmpeg: MKV/HEVC/AC3 → H.264/AAC);
 - override-плагины Lampa (`lampainit.js`, `deny.js`);
-- nginx с прокси RuTube;
+- клиентские плагины `hlsx.js`/`gts-on.js`/`resume.js` (их отдаёт сам lampac);
+- образец конфига reverse proxy (`nginx/nginx.conf`);
 - `docker-compose.yml` и установщик.
 
 ## Быстрый старт
@@ -30,9 +31,14 @@ curl -fsSL https://raw.githubusercontent.com/DrVidjet/lampac-fixed/main/install.
 
 По умолчанию:
 
-- Lampa: `http://<IP>:8080`
+- Lampa: `http://<IP>:9118`
 - каталог: `/opt/lampac-fixed`
 - медиа: `/mnt/media` (переопределяется `MEDIA_PATH`)
+
+> Транскод (HLS) требует reverse proxy: `/hlsx/` и `/hls/` должны указывать на
+> `127.0.0.1:8090` — см. раздел «Reverse proxy». Без него браузер не проиграет
+> MKV/HEVC/AC3/AVI из торрентов (в Lampa будет «Видео не найдено или
+> повреждено»).
 
 ```bash
 MEDIA_PATH=/mnt/media INSTALL_DIR=/opt/lampac-fixed \
@@ -49,12 +55,12 @@ MEDIA_PATH=/mnt/media INSTALL_DIR=/opt/lampac-fixed \
 | Пароль в Lampa виден как текст | `password: true` + DOM-маскировка в `deny.js` |
 | Слепые зоны кликов мышью | `appReplace` для `canClick`/`noDubleClick` + runtime `platform=browser` + rescue скруглённых углов |
 | Тип навигации | по умолчанию «Пульт с мышкой» |
-| Заставка | по умолчанию «Природа» |
+| Заставка | выключена по умолчанию (`trigger('screensaver', true)` → `false`); если включить — тип «Природа» |
 | Буфер предзагрузки | по умолчанию выключен |
 | Android-плеер | по умолчанию встроенный плеер Lampa |
 | Браузер не играет MKV: «Видео не найдено или повреждено» | «Транскодирование» включено по умолчанию (`appReplace`: `torrserver_gts` → `true`), поток отдаётся как HLS |
 | Лишние источники | убраны «Shots», остались «Торренты», «Онлайн» и «Трейлеры» |
-| Трейлеры только с YouTube | источник RuTube: поиск + HLS через nginx-прокси + встроенный `Lampa.Player` |
+| Трейлеры только с YouTube | источник RuTube: поиск + HLS через reverse proxy + встроенный `Lampa.Player` |
 | Утечка доступа к TorrServer | accsdb-токен, `defaultPasswd`, Basic-auth, без публикации 9118/9085 |
 | Браузер падает с `details [manifestIncompatibleCodecsError] fatal [true]` | `hls-transcode` качает источник через внутренний origin, кодеки без `CODECS` определяет `ffprobe`, fail-open в оригинал убран |
 
@@ -66,10 +72,7 @@ MEDIA_PATH=/mnt/media INSTALL_DIR=/opt/lampac-fixed \
 ├── init.conf                 # шаблон, секреты подставляются установщиком
 ├── install.sh                # curl | sudo bash
 ├── nginx/
-│   ├── nginx.conf            # HTTP 8080 + RuTube-прокси + /hlsx/ + /hls/
-│   └── lampac-plugins/
-│       ├── hlsx.js           # перехват .m3u8 и /ts/stream -> /hlsx/play
-│       └── gts-on.js         # форсит torrserver_gts=true
+│   └── nginx.conf            # образец reverse proxy: RuTube + /hlsx/ + /hls/
 ├── modules/
 │   ├── WatchTogether.manifest.json  # включает модуль WatchTogether из образа
 │   └── Tracks.manifest.json         # включает модуль Tracks из образа
@@ -77,6 +80,7 @@ MEDIA_PATH=/mnt/media INSTALL_DIR=/opt/lampac-fixed \
 │   ├── deny.js               # маскировка пароля
 │   └── lampainit.js          # RuTube-трейлеры, click rescue, platform fix
 ├── plugins/
+│   ├── client/               # клиентские плагины Lampa (hlsx, gts-on, resume, localfilms)
 │   ├── gst.js                # GStreamer (стоковый из образа)
 │   └── torrserver-plugins.js # патченный ts.js
 ├── hls-transcode/            # GStreamer/ffmpeg → HLS (порт 8090)
@@ -118,6 +122,14 @@ services:
       - ${MEDIA_PATH:-./media}:/mnt/media
       - ./plugins/torrserver-plugins.js:/lampac/module/TorrServer/plugins.js:ro
       - ./plugins/gst.js:/lampac/module/GStreamer/plugins/gst.js:ro
+      - ./modules/WatchTogether.manifest.json:/lampac/module/WatchTogether/manifest.json:ro
+      - ./modules/Tracks.manifest.json:/lampac/module/Tracks/manifest.json:ro
+      - ./data/ffprobe:/lampac/data/ffprobe:ro
+      - ./plugins/client/hlsx.js:/lampac/wwwroot/hlsx.js:ro
+      - ./plugins/client/gts-on.js:/lampac/wwwroot/gts-on.js:ro
+      - ./plugins/client/resume.js:/lampac/wwwroot/resume.js:ro
+      - ./plugins/client/localfilms-boot.js:/lampac/wwwroot/localfilms-boot.js:ro
+      - ./plugins/client/localfilms.js:/lampac/wwwroot/localfilms.js:ro
       - ./overrides:/lampac/plugins/override:ro
     logging: *default-logging
 
@@ -149,17 +161,8 @@ services:
       - ${MEDIA_PATH:-./media}/hls-cache:/cache
     logging: *default-logging
 
-  nginx:
-    image: nginx:1.27-alpine
-    container_name: lampac-fixed-nginx
-    network_mode: host
-    restart: unless-stopped
-    volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./nginx/lampac-plugins:/etc/nginx/lampac-plugins:ro
-    depends_on:
-      - lampac
-    logging: *default-logging
+# nginx/Caddy не входят в compose: ставьте их снаружи (см. раздел
+# «Reverse proxy»). Образец — nginx/nginx.conf.
 ```
 
 `MEDIA_PATH` и `TZ` берутся из `.env` (создаёт установщик) или окружения.
@@ -204,7 +207,7 @@ services:
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
 | `LOCAL_LIBRARY` | `ask` | `ask` — спросить; `yes`/`no` — без вопроса |
-| `QBIT_WEBUI_PORT` | `8081` | порт WebUI qBittorrent (8080 занят nginx) |
+| `QBIT_WEBUI_PORT` | `8081` | порт WebUI qBittorrent |
 | `QBIT_WEBUI_BIND` | `0.0.0.0` | `127.0.0.1` — WebUI только с хоста |
 | `LF_PORT` | `8099` | порт бэкенда localfilms |
 
@@ -241,7 +244,7 @@ chmod 600 passwd
 docker compose up -d
 ```
 
-Откройте `http://<IP>:8080`, войдите через «Вход по паролю» токеном из шага 1.
+Откройте `http://<IP>:9118`, войдите через «Вход по паролю» токеном из шага 1.
 
 ## Reverse proxy (nginx / Caddy)
 
@@ -256,7 +259,7 @@ TLS-сайт, который проксирует их как есть и **до
 | `/hlsx/` | `127.0.0.1:8090/` — префикс **срезать** | вход транскодера: `/play`, `/health` |
 | `/hls/` | `127.0.0.1:8090` — префикс **не срезать** | плейлисты и сегменты после редиректа `/gst/play` |
 | `/localfilms/` | `127.0.0.1:8099` | API + Range-стриминг (профиль `localfilms`) |
-| `= /hlsx.js`, `= /gts-on.js`, `= /resume.js` | файлы `nginx/lampac-plugins/` | клиентские плагины |
+| `/hlsx.js`, `/gts-on.js`, `/resume.js` | отдаёт сам lampac (`plugins/client/` → `/lampac/wwwroot/`) | клиентские плагины |
 
 Что чаще всего ломает просмотр:
 
@@ -353,7 +356,7 @@ server {
 ```
 
 Плагины можно отдавать файлом, а не через lampac:
-`cp nginx/lampac-plugins/*.js /etc/nginx/lampac-plugins/` и
+`cp plugins/client/*.js /etc/nginx/lampac-plugins/` и
 
 ```nginx
 location = /hlsx.js {
@@ -438,7 +441,7 @@ nginx обязан проксировать в `hls-transcode` **два** пре
 
 **Почему был `manifestIncompatibleCodecsError`.** Транскодер качал исходник по
 публичному адресу (`https://<домен>/...`). Внутри контейнера это имя нередко
-указывает на него самого (или на внутренний IP, где 443/8080 не слушают) —
+указывает на него самого (или на внутренний IP, где 443 не слушает) —
 ffmpeg получал `Connection refused`, а при падении код отдавал оригинальный
 манифест (fail-open). В итоге `hls.js` получал HEVC/AC-3 и падал фатально:
 `details [manifestIncompatibleCodecsError] fatal [true]`. На Android TV,
@@ -482,8 +485,8 @@ ffmpeg получал `Connection refused`, а при падении код от
 Проверка:
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/watchtogether.js  # 200
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/tracks.js         # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9118/watchtogether.js  # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9118/tracks.js         # 200
 docker logs lampac | grep -E 'loaded module: (WatchTogether|Tracks)'
 ```
 
@@ -523,7 +526,7 @@ docker compose up -d
 ## Безопасность
 
 - `accsdb` включён; токен и `defaultPasswd` генерируются случайно.
-- Не публикуйте наружу `9118` (lampac) и `9085` (TorrServer) — только nginx.
+- Наружу — только reverse proxy с TLS; `9118` (lampac) и `9085` (TorrServer) не публикуйте напрямую.
 - Токен/пароль — секреты. Не коммитьте `init.conf` после подстановки значений.
 - `passwd` (root-пароль AdminPanel) создаётся пустым; задайте свой, если используете `/stats` и AdminPanel.
 

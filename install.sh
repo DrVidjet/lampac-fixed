@@ -293,7 +293,7 @@ cat <<EOF
 
 $(printf '\033[1;32m')Готово.$(printf '\033[0m')
 
-Lampa web:            http://${IP}:8080
+Lampa web:            http://${IP}:9118
 Каталог установки:    ${INSTALL_DIR}
 accsdb токен:         ${TOKEN}
 TorrServer пароль:    ${TSPASS}
@@ -301,7 +301,7 @@ TorrServer пароль:    ${TSPASS}
 Вход в Lampa: "Вход по паролю" -> токен выше.
 TorrServer: логин = токен, пароль = TorrServer пароль (если вводите вручную).
 
-Порты 9118/9085 наружу не публикуйте — используйте nginx на 8080.
+Наружу — только reverse proxy (nginx/Caddy); 9118 и 9085 напрямую не публикуйте.
 Смените токен/пароль в ${INSTALL_DIR}/init.conf, если нужно.
 EOF
 
