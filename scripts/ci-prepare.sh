@@ -19,8 +19,9 @@ PY
 mkdir -p data/{cache,database,ts,dlna,cloudflare,jackett,qbittorrent,localfilms}
 mkdir -p media/{torrents,hls-cache,films,serials,downloads/incomplete}
 touch passwd
-sudo chown -R 1000:1000 data passwd media 2>/dev/null || chown -R 1000:1000 data passwd media
-chmod 600 passwd
+sudo chown -R 1000:1000 data media 2>/dev/null || chown -R 1000:1000 data media
+sudo chown 1000:1000 passwd 2>/dev/null || chown 1000:1000 passwd
+sudo chmod 600 passwd 2>/dev/null || chmod 600 passwd
 
 if [ ! -x data/ffprobe ]; then
   curl -fsSL -o /tmp/ffprobe.tar.xz \
