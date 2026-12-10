@@ -22,8 +22,9 @@
       if (!e || !e.data || !e.data.url) return;
       var url = e.data.url;
       if (url.indexOf('/hlsx/') !== -1) return;
-      if (url.indexOf('/ts/') !== -1) return;
-      if (!/\.m3u8(\?|$)/i.test(url)) return;
+      var isTsStream = url.indexOf('/ts/stream') !== -1;
+      if (!isTsStream && url.indexOf('/ts/') !== -1) return;
+      if (!isTsStream && !/\.m3u8(\?|$)/i.test(url)) return;
       var b64 = encode(url);
       if (!b64 || busy) return;
 

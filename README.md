@@ -66,9 +66,13 @@ MEDIA_PATH=/mnt/media INSTALL_DIR=/opt/lampac-fixed \
 ├── init.conf                 # шаблон, секреты подставляются установщиком
 ├── install.sh                # curl | sudo bash
 ├── nginx/
-│   ├── nginx.conf            # HTTP 8080 + RuTube-прокси + /hlsx/
+│   ├── nginx.conf            # HTTP 8080 + RuTube-прокси + /hlsx/ + /hls/
 │   └── lampac-plugins/
-│       └── hlsx.js           # перехват .m3u8 -> /hlsx/play
+│       ├── hlsx.js           # перехват .m3u8 и /ts/stream -> /hlsx/play
+│       └── gts-on.js         # форсит torrserver_gts=true
+├── modules/
+│   ├── WatchTogether.manifest.json  # включает модуль WatchTogether из образа
+│   └── Tracks.manifest.json         # включает модуль Tracks из образа
 ├── overrides/
 │   ├── deny.js               # маскировка пароля
 │   └── lampainit.js          # RuTube-трейлеры, click rescue, platform fix
@@ -239,28 +243,198 @@ docker compose up -d
 
 Откройте `http://<IP>:8080`, войдите через «Вход по паролю» токеном из шага 1.
 
-## HTTPS и свой домен
+## Reverse proxy (nginx / Caddy)
 
-В комплекте nginx слушает **8080 без TLS** — так проще запустить с нуля. Для боевого домена:
+lampac слушает `:9118` (Kestrel, HTTP/1.1 + WebSocket), транскодер —
+`:8090`, локальная медиатека — `:8099`. Всё, что нужно снаружи, — один
+TLS-сайт, который проксирует их как есть и **дополнительно** отдаёт
+служебные префиксы:
 
-1. поставьте контейнер за существующий reverse proxy (nginx/Caddy) с Let's Encrypt;
-2. либо добавьте в `nginx/nginx.conf` `listen 443 ssl;` и смонтируйте сертификаты.
+| Путь | Куда | Зачем |
+|---|---|---|
+| `/` (остальное) | `127.0.0.1:9118` | UI Lampa, `/ts/*`, `/lite/*`, `/watch_together/`, WS `/wt/c/*`, `/sync` |
+| `/hlsx/` | `127.0.0.1:8090/` — префикс **срезать** | вход транскодера: `/play`, `/health` |
+| `/hls/` | `127.0.0.1:8090` — префикс **не срезать** | плейлисты и сегменты после редиректа `/gst/play` |
+| `/localfilms/` | `127.0.0.1:8099` | API + Range-стриминг (профиль `localfilms`) |
+| `= /hlsx.js`, `= /gts-on.js`, `= /resume.js` | файлы `nginx/lampac-plugins/` | клиентские плагины |
 
-При внешнем proxy обязательно продублируйте пять location:
+Что чаще всего ломает просмотр:
 
-- `/rutube-api/` → `https://rutube.ru/api/`
-- `/rutube-master/` → `https://bl.rutube.ru/`
-- `~ ^/rutube-hls/(?<rhhost>[^/]+)/(?<rhpath>.*)$` → `https://$rhhost/$rhpath$is_args$args`
-- `/hlsx/` → `http://127.0.0.1:8090/` (`proxy_buffering off`)
-- `= /hlsx.js` → файл `nginx/lampac-plugins/hlsx.js`
+- **`/hls/` нельзя срезать.** `hls-transcode` ждёт `/hls/<id>/index.m3u8`;
+  при `proxy_pass http://127.0.0.1:8090/;` (со слэшем) манифест уйдёт как
+  `/<id>/index.m3u8` → 404 и в Lampa «Видео не найдено или повреждено».
+- **`/hlsx/` наоборот срезается** (`proxy_pass .../` со слэшем) — сервис
+  отвечает на `/play`, `/health`, `/hls/...`.
+- `proxy_buffering off` + `proxy_read_timeout 3600s` для `/`, `/hlsx/`,
+  `/hls/`, `/localfilms/`: HLS и торрент-потоки живут минутами, буфер ломает
+  перемотку.
+- WebSocket: `proxy_http_version 1.1` и `Upgrade`/`Connection` — нужны для
+  `/wt/c/*` (WatchTogether), `/sync`, `/ts/*`.
+- `Host` передавать как есть: из него `hls-transcode` берёт публичное имя,
+  а lampac строит абсолютные ссылки.
+- `X-Forwarded-Proto $scheme` и `X-Forwarded-For`: без них accsdb и ссылки на
+  `/gst/...` могут получить `http`.
+- Если внешнее имя не совпадает с тем, что видит контейнер, задайте
+  `PUBLIC_HOSTS=<домен>[,<домен>]` для `hls-transcode` — иначе ffmpeg пойдёт по
+  публичному URL и получит `Connection refused`.
+- `client_max_body_size 0` — загрузка `.torrent` и постеров в AdminPanel.
+- `/adminpanel`, `/weblog` лучше закрыть по IP или basic-auth: это root-доступ.
 
-Иначе встроенный плеер RuTube-трейлеров не сможет получить HLS, а `hlsx.js`
-не включится (он проверяет `/hlsx/health`) и HEVC/AC3 пойдут в браузер как есть.
+### nginx
+
+`map` — в `http {}` (например, `/etc/nginx/conf.d/upgrade.conf`):
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+```
+
+`server {}`:
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name media.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/media.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/media.example.com/privkey.pem;
+
+    client_max_body_size 0;
+
+    # Транскодер: вход /play и /health (префикс срезаем).
+    location /hlsx/ {
+        proxy_pass http://127.0.0.1:8090/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+
+    # Плейлисты/сегменты после редиректа /gst/play — префикс НЕ срезаем.
+    location /hls/ {
+        proxy_pass http://127.0.0.1:8090;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+
+    # Локальная медиатека (профиль localfilms).
+    location /localfilms/ {
+        proxy_pass http://127.0.0.1:8099;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Range $http_range;
+        proxy_set_header If-Range $http_if_range;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+
+    # Всё остальное — lampac (включая WebSocket /wt/c/, /sync, /ts/*).
+    location / {
+        proxy_pass http://127.0.0.1:9118;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+Плагины можно отдавать файлом, а не через lampac:
+`cp nginx/lampac-plugins/*.js /etc/nginx/lampac-plugins/` и
+
+```nginx
+location = /hlsx.js {
+    alias /etc/nginx/lampac-plugins/hlsx.js;
+    default_type application/javascript;
+    add_header Cache-Control "no-cache";
+}
+```
+
+(то же для `gts-on.js`, `resume.js`, `localfilms*.js`).
+
+Если нужны RuTube-трейлеры, продублируйте ещё три location из
+`nginx/nginx.conf`: `/rutube-api/` → `https://rutube.ru/api/`,
+`/rutube-master/` → `https://bl.rutube.ru/` и
+`~ ^/rutube-hls/(?<rhhost>[^/]+)/(?<rhpath>.*)$` → `https://$rhhost/$rhpath$is_args$args`
+(с `proxy_ssl_server_name on` и проверкой `$rh_allowed`).
+
+### Caddy
+
+```caddyfile
+media.example.com {
+    encode zstd gzip
+
+    # Вход транскодера: Caddy префикс не срезает — срезаем вручную.
+    handle /hlsx/* {
+        uri strip_prefix /hlsx
+        reverse_proxy 127.0.0.1:8090 {
+            flush_interval -1
+        }
+    }
+
+    # Плейлисты/сегменты: путь передаём как есть.
+    handle /hls/* {
+        reverse_proxy 127.0.0.1:8090 {
+            flush_interval -1
+        }
+    }
+
+    handle /localfilms/* {
+        reverse_proxy 127.0.0.1:8099 {
+            flush_interval -1
+        }
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:9118 {
+            flush_interval -1
+        }
+    }
+}
+```
+
+Caddy сам проксирует WebSocket (HTTP/1.1 upgrade) и передаёт `Host`.
+`flush_interval -1` отключает буферизацию — обязателен для HLS и Range.
+Плагины: `handle /hlsx.js { root * /srv/lampac-plugins; file_server }`
+(или `respond` с содержимым файла).
+
+### Проверка после настройки
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' https://media.example.com/hlsx/health   # 200
+curl -s -o /dev/null -w '%{http_code}\n' https://media.example.com/gts-on.js     # 200
+curl -s -o /dev/null -w '%{http_code}\n' https://media.example.com/              # 200
+```
+
+- `/hlsx/health` не 200 → `hlsx.js` не активируется, HEVC/AC3 пойдут в браузер.
+- `/hls/<id>/...` отдаёт JSON с `accsdb` → забыт блок `/hls/`.
+- манифест 404 → префикс `/hls` срезан лишним слэшем в `proxy_pass`.
 
 ## HLS-транскодер и кодеки
 
-`hlsx.js` уводит любой `.m3u8` через `/hlsx/play`, а `hls-transcode` скачивает
-источник и при необходимости перекодирует в H.264/AAC.
+`hlsx.js` уводит любой `.m3u8` (а также торрент-потоки `/ts/stream`) через
+`/hlsx/play`, а `hls-transcode` скачивает источник и при необходимости
+перекодирует в H.264/AAC. `gts-on.js` принудительно включает в Lampa
+«Транскодирование» (`torrserver_gts=true`) — без него клиент идёт в сломанный
+встроенный `/ts/gst`.
+
+nginx обязан проксировать в `hls-transcode` **два** префикса: `/hlsx/`
+(вход `/play`) и `/hls/` (`/gst/play` редиректит на `/hls/<id>/index.m3u8`).
+Без `/hls/` запрос уходит в lampac и отдаёт JSON accsdb вместо плейлиста —
+в Lampa это «Видео не найдено или повреждено».
 
 **Почему был `manifestIncompatibleCodecsError`.** Транскодер качал исходник по
 публичному адресу (`https://<домен>/...`). Внутри контейнера это имя нередко
@@ -286,6 +460,32 @@ ffmpeg получал `Connection refused`, а при падении код от
 
 Диагностика: `docker logs --tail 50 hls-transcode` и
 `${MEDIA_PATH}/hls-cache/<id>/ffmpeg.log`.
+
+## Модули из образа: WatchTogether и Tracks
+
+Оба модуля есть в образе, но выключены (`"enable": false` в
+`/lampac/module/<Mod>/manifest.json`). В репозитории лежат включённые манифесты
+(`modules/`), которые монтируются в контейнер, — правки в образе не нужны.
+
+- **WatchTogether** — синхронизированный просмотр: `/watchtogether.js` (плагин
+  Lampa), `/watch_together/` (веб-плеер для гостей), WS `/wt/c/{channel}`.
+  Комнаты совместимы с lparty.js/JustPlus Player. Лимиты и GC — секция
+  `WatchTogether` в `init.conf`.
+- **Tracks** — переключение аудиодорожек и субтитров: `/tracks.js` и `/ffprobe`.
+  Модуль ищет бинарь `data/ffprobe`, затем `PATH`; `install.sh` скачивает
+  статическую сборку в `data/ffprobe` (x86_64).
+
+В `init.conf` оба модуля подключены как клиентские плагины
+(`{localhost}/watchtogether.js`, `{localhost}/tracks.js`), а `Tracks` убран из
+`BaseModule.SkipModules` — иначе lampac его не компилирует.
+
+Проверка:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/watchtogether.js  # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/tracks.js         # 200
+docker logs lampac | grep -E 'loaded module: (WatchTogether|Tracks)'
+```
 
 ## TorrServer
 

@@ -73,7 +73,7 @@ curl -fsSL "https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz" \
   | tar -xz -C "$TMP" --strip-components=1
 
 mkdir -p "$INSTALL_DIR"
-for item in docker-compose.yml nginx plugins overrides scripts hls-transcode localfilms; do
+for item in docker-compose.yml nginx plugins modules overrides scripts hls-transcode localfilms; do
   rm -rf "$INSTALL_DIR/$item"
   cp -a "$TMP/$item" "$INSTALL_DIR/$item"
 done
@@ -138,6 +138,28 @@ chown -R 1000:1000 "$INSTALL_DIR/data"
 chown 1000:1000 "$INSTALL_DIR/passwd"
 chmod 600 "$INSTALL_DIR/passwd"
 chown 1000:1000 "$MEDIA_PATH/torrents" 2>/dev/null || true
+
+# --- ffprobe for the Tracks module (static build) ----------------------------
+if [ ! -x "$INSTALL_DIR/data/ffprobe" ]; then
+  case "$(uname -m)" in
+    x86_64|amd64)
+      log "Downloading static ffprobe (Tracks)"
+      if curl -fsSL -o /tmp/ffprobe.tar.xz \
+           https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz; then
+        mkdir -p /tmp/ffprobe.x
+        tar -xJf /tmp/ffprobe.tar.xz -C /tmp/ffprobe.x 2>/dev/null || true
+        src="$(find /tmp/ffprobe.x -type f -name ffprobe | head -1)"
+        [ -n "$src" ] && cp "$src" "$INSTALL_DIR/data/ffprobe" \
+          && chmod 755 "$INSTALL_DIR/data/ffprobe"
+        rm -rf /tmp/ffprobe.x /tmp/ffprobe.tar.xz
+      fi
+      [ -x "$INSTALL_DIR/data/ffprobe" ] || warn "ffprobe download failed; Tracks will return empty"
+      ;;
+    *)
+      warn "ffprobe not fetched for $(uname -m); Tracks will return empty"
+      ;;
+  esac
+fi
 
 # --- optional local library --------------------------------------------------
 if [ "$LOCAL_LIBRARY" = "ask" ]; then
