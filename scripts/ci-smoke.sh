@@ -67,11 +67,11 @@ command -v ffmpeg >/dev/null 2>&1 || FFMPEG="docker exec hls-transcode ffmpeg"
 $FFMPEG -hide_banner -loglevel error -y -f lavfi -i testsrc=size=320x240:rate=10 \
   -f lavfi -i sine=frequency=440 -t 10 -c:v mpeg4 -c:a libmp3lame -b:a 96k /tmp/ci-test.avi
 
-python3 -m http.server 8123 --bind 127.0.0.1 --directory /tmp >/tmp/ci-http.log 2>&1 &
+python3 -m http.server 8123 --bind 0.0.0.0 --directory /tmp >/tmp/ci-http.log 2>&1 &
 SRV=$!
 sleep 1
-
-B64="$(python3 -c 'import base64;print(base64.b64encode(b"http://127.0.0.1:8123/ci-test.avi").decode())')"
+TEST_IP="$(hostname -I | awk '{print $1}')"
+B64="$(python3 -c 'import base64,sys;print(base64.b64encode(("http://%s:8123/ci-test.avi" % sys.argv[1]).encode()).decode())' "$TEST_IP")"
 LOC="$(curl -s -D - -o /dev/null --max-time 15 "$HLS/play?url=$B64" | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r')"
 if [ -n "$LOC" ] && [ "${LOC#/}" != "$LOC" ]; then
   row "play redirect" "302 + /hls/" "ok" "ok"
