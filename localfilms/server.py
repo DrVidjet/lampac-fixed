@@ -331,13 +331,14 @@ def parse_se(path):
         m = rx.search(base)
         if m and m.lastindex == 2:
             return int(m.group(1)), int(m.group(2))
+    parent = os.path.basename(os.path.dirname(path))
+    pm = SEASON_DIR_RE.match(parent)
     m = SE_RE[4].search(base)
     if m:
-        return None, int(m.group(1))
-    parent = os.path.basename(os.path.dirname(path))
-    m = SEASON_DIR_RE.match(parent)
-    if m:
-        return int(m.group(2)), None
+        # "NN серия" без номера сезона: берём сезон из родительской папки
+        return (int(pm.group(2)) if pm else None), int(m.group(1))
+    if pm:
+        return int(pm.group(2)), None
     return None
 
 

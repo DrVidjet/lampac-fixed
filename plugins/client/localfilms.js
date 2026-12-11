@@ -269,8 +269,9 @@
         if (e.season) label += 'S' + pad(e.season);
         if (e.episode) label += 'E' + pad(e.episode);
         if (label) label += ' · ';
+        var name = basename(e.path).replace(/^S\d{1,2}E\d{1,4}\s*[-–—.]?\s*/i, '');
         return {
-          title: label + basename(e.path),
+          title: label + name,
           season: e.season,
           episode: e.episode,
           url: playUrl(e.path),
