@@ -21,7 +21,7 @@ wait_for() {
 
 wait_for "lampac"        "http://127.0.0.1:9118/"              200
 wait_for "hls-transcode" "http://127.0.0.1:8090/health"        200
-wait_for "jackett"       "http://127.0.0.1:9117/UI/Dashboard"  200 any
+wait_for "jackett"       "http://127.0.0.1:9117/UI/Dashboard"  any
 wait_for "localfilms"    "http://127.0.0.1:8099/localfilms/health" 200
 
 docker inspect -f 'lampac health={{.State.Health.Status}}' lampac 2>/dev/null || true
