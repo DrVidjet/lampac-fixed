@@ -20,6 +20,15 @@
   Lampa.Player.listener.follow('create', function (e) {
     try {
       if (!e || !e.data || !e.data.url) return;
+      // В комнате WatchTogether плеером управляет lparty: наш перезапуск
+      // (abort + close + play) рвёт синхронизацию и у гостя чёрный экран.
+      try {
+        var wt = window.WatchTogether;
+        if (wt && typeof wt.state === 'function') {
+          var st = wt.state();
+          if (st && st.inRoom) return;
+        }
+      } catch (errWT) {}
       var url = e.data.url;
       if (url.indexOf('/hlsx/') !== -1) return;
       var isTsStream = url.indexOf('/ts/stream') !== -1;
