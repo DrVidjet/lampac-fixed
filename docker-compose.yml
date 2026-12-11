@@ -29,6 +29,7 @@ services:
       - ./plugins/torrserver-plugins.js:/lampac/module/TorrServer/plugins.js:ro
       - ./plugins/gst.js:/lampac/module/GStreamer/plugins/gst.js:ro
       - ./modules/WatchTogether.manifest.json:/lampac/module/WatchTogether/manifest.json:ro
+      - ./modules/WatchTogether.plugin.js:/lampac/module/WatchTogether/plugin.js:ro
       - ./modules/Tracks.manifest.json:/lampac/module/Tracks/manifest.json:ro
       - ./data/ffprobe:/lampac/data/ffprobe:ro
       - ./overrides:/lampac/plugins/override:ro
