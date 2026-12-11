@@ -144,15 +144,19 @@ if [ ! -x "$INSTALL_DIR/data/ffprobe" ]; then
   case "$(uname -m)" in
     x86_64|amd64)
       log "Downloading static ffprobe (Tracks)"
-      if curl -fsSL -o /tmp/ffprobe.tar.xz \
-           https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz; then
+      for url in \
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" \
+        "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"; do
+        curl -fsSL --retry 3 -o /tmp/ffprobe.tar.xz "$url" || continue
+        tar -tJf /tmp/ffprobe.tar.xz >/dev/null 2>&1 || continue
         mkdir -p /tmp/ffprobe.x
         tar -xJf /tmp/ffprobe.tar.xz -C /tmp/ffprobe.x 2>/dev/null || true
         src="$(find /tmp/ffprobe.x -type f -name ffprobe | head -1)"
         [ -n "$src" ] && cp "$src" "$INSTALL_DIR/data/ffprobe" \
           && chmod 755 "$INSTALL_DIR/data/ffprobe"
         rm -rf /tmp/ffprobe.x /tmp/ffprobe.tar.xz
-      fi
+        [ -x "$INSTALL_DIR/data/ffprobe" ] && break
+      done
       [ -x "$INSTALL_DIR/data/ffprobe" ] || warn "ffprobe download failed; Tracks will return empty"
       ;;
     *)

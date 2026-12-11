@@ -24,14 +24,20 @@ sudo chown 1000:1000 passwd 2>/dev/null || chown 1000:1000 passwd
 sudo chmod 600 passwd 2>/dev/null || chmod 600 passwd
 
 if [ ! -x data/ffprobe ]; then
-  curl -fsSL -o /tmp/ffprobe.tar.xz \
-    https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz
-  mkdir -p /tmp/ffprobe.x
-  tar -xJf /tmp/ffprobe.tar.xz -C /tmp/ffprobe.x
-  cp "$(find /tmp/ffprobe.x -type f -name ffprobe | head -1)" data/ffprobe
-  chmod 755 data/ffprobe
-  rm -rf /tmp/ffprobe.x /tmp/ffprobe.tar.xz
+  for url in \
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" \
+    "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"; do
+    if curl -fsSL --retry 3 -o /tmp/ff.tar.xz "$url" && tar -tJf /tmp/ff.tar.xz >/dev/null 2>&1; then
+      mkdir -p /tmp/ff.x
+      tar -xJf /tmp/ff.tar.xz -C /tmp/ff.x
+      cp "$(find /tmp/ff.x -type f -name ffprobe | head -1)" data/ffprobe
+      chmod 755 data/ffprobe
+      rm -rf /tmp/ff.x /tmp/ff.tar.xz
+      break
+    fi
+  done
 fi
+test -x data/ffprobe || { echo "ffprobe download failed"; exit 1; }
 
 cat > .env <<EOF
 TZ=Europe/Samara
