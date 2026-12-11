@@ -167,6 +167,33 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write((msg + "\n").encode())
 
+    def pipe_media(self, url):
+        """Проксирование mp4 с Range: источник без CORS играет от нашего домена."""
+        headers = {"User-Agent": "Mozilla/5.0"}
+        rng = self.headers.get("Range")
+        if rng:
+            headers["Range"] = rng
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                self.send_response(getattr(r, "status", 200))
+                self.cors()
+                for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                    v = r.headers.get(h)
+                    if v:
+                        self.send_header(h, v)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                shutil.copyfileobj(r, self.wfile)
+        except urllib.error.HTTPError as e:
+            self.send_response(e.code)
+            self.cors()
+            self.end_headers()
+        except Exception:
+            self.send_response(502)
+            self.cors()
+            self.end_headers()
+
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         if u.path == "/health":
@@ -174,6 +201,23 @@ class Handler(BaseHTTPRequestHandler):
             self.cors()
             self.end_headers()
             self.wfile.write(b"ok")
+            return
+
+        if u.path == "/raw":
+            q = urllib.parse.parse_qs(u.query)
+            raw = q.get("url", [""])[0]
+            url = raw
+            if not raw.startswith("http"):
+                try:
+                    url = base64.b64decode(raw).decode()
+                except Exception:
+                    url = ""
+            if not url.startswith("http"):
+                self.send_response(400)
+                self.cors()
+                self.end_headers()
+                return
+            self.pipe_media(url)
             return
 
         if u.path == "/play":

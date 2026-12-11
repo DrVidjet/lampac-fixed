@@ -23,8 +23,15 @@
       var url = e.data.url;
       if (url.indexOf('/hlsx/') !== -1) return;
       var isTsStream = url.indexOf('/ts/stream') !== -1;
+      var u = null;
+      try { u = new URL(url, location.href); } catch (err) { return; }
+      var isMp4 = /\.mp4(\?|$)/i.test(u.pathname);
       if (!isTsStream && url.indexOf('/ts/') !== -1) return;
-      if (!isTsStream && !/\.m3u8(\?|$)/i.test(url)) return;
+      // mp4-источники (часто без CORS или с credentials) проксируем байтами.
+      if (!isTsStream && !isMp4) {
+        if (u.hostname === location.hostname) return;
+        if (!/\.m3u8(\?|$)/i.test(u.pathname)) return;
+      }
       var b64 = encode(url);
       if (!b64 || busy) return;
 
@@ -36,8 +43,9 @@
           Lampa.Player.close();
           var data = Object.assign({}, e.data);
           data.url_orig = url;
-          data.url = BASE + '/play?url=' + encodeURIComponent(b64);
-          data.hls_type = 'hlsjs';
+          data.url = isMp4 ? (BASE + '/raw?url=' + encodeURIComponent(b64))
+                           : (BASE + '/play?url=' + encodeURIComponent(b64));
+          data.hls_type = isMp4 ? 'native' : 'hlsjs';
           data.hls_manifest_timeout = 120000;
           Lampa.Player.play(data);
         } catch (err) {}
