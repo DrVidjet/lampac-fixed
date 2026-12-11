@@ -88,6 +88,103 @@
     return n < 10 ? '0' + n : '' + n;
   }
 
+  function fmtClock(sec) {
+    sec = Math.max(0, Math.round(Number(sec) || 0));
+    var h = Math.floor(sec / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    var s = sec % 60;
+    return (h ? h + ':' + pad(m) : '' + m) + ':' + pad(s);
+  }
+
+  // Метка в списке серий: ✓ — просмотрено, ▶ + время — остановились здесь.
+  function watchBadge(time, duration) {
+    time = Number(time) || 0;
+    duration = Number(duration) || 0;
+    if (time < 20) return '';
+    if (duration > 0 && time / duration >= 0.95) return '✓ ';
+    return '▶ ' + fmtClock(time) + ' · ';
+  }
+
+  // Текущее воспроизведение: куда сохранять позицию и с чего начинать.
+  var playing = { path: '', last: 0, duration: 0, last_time: 0 };
+
+  function savePosition(path, time, duration) {
+    if (!path) return;
+    try {
+      $.ajax({
+        url: apiUrl('/position'),
+        type: 'POST',
+        contentType: 'application/json',
+        headers: { 'X-Uid': uid() },
+        data: JSON.stringify({
+          path: path,
+          time: Math.round(Number(time) || 0),
+          duration: Math.round(Number(duration) || 0)
+        }),
+        timeout: 6000
+      });
+    } catch (e) {}
+  }
+
+  function startTracking(path, startAt) {
+    playing = { path: path, last: 0, duration: 0, last_time: Number(startAt) || 0 };
+  }
+
+  // Перемотка на сохранённую позицию: ждём, пока плеер отдаст метаданные.
+  function seekTo(sec, path) {
+    sec = Number(sec) || 0;
+    if (sec < 20) return;
+    var tries = 0;
+    var timer = setInterval(function () {
+      tries++;
+      var v = document.querySelector('video');
+      if (!v || playing.path !== path) {
+        if (tries > 160) clearInterval(timer);
+        if (playing.path !== path) clearInterval(timer);
+        return;
+      }
+      if (v.readyState < 1 || (!v.duration && v.duration !== Infinity)) {
+        if (tries > 160) clearInterval(timer);
+        return;
+      }
+      clearInterval(timer);
+      var target = sec;
+      if (isFinite(v.duration) && v.duration > 5) target = Math.min(sec, v.duration - 5);
+      try {
+        if (Math.abs(v.currentTime - target) > 5) {
+          v.currentTime = target;
+          Lampa.Noty.show('Продолжаю с ' + fmtClock(target), { time: 2500 });
+        }
+      } catch (e) {}
+    }, 500);
+  }
+
+  function installTracker() {
+    if (!Lampa.Player || !Lampa.Player.listener) return;
+    Lampa.Player.listener.follow('timeupdate', function (e) {
+      if (!playing.path || !e) return;
+      var v = document.querySelector('video');
+      playing.last_time = Number(e.current) || 0;
+      if (v && isFinite(v.duration) && v.duration > 0) playing.duration = v.duration;
+      else if (Number(e.duration) > 0) playing.duration = Number(e.duration);
+      var now = Date.now();
+      if (now - playing.last < 15000) return;
+      playing.last = now;
+      savePosition(playing.path, playing.last_time, playing.duration);
+    });
+    function flush() {
+      if (!playing.path) return;
+      var v = document.querySelector('video');
+      var t = (v && isFinite(v.currentTime)) ? v.currentTime : playing.last_time;
+      var d = (v && isFinite(v.duration)) ? v.duration : playing.duration;
+      var path = playing.path;
+      playing.path = '';
+      savePosition(path, t, d);
+    }
+    Lampa.Player.listener.follow('close', flush);
+    Lampa.Player.listener.follow('destroy', flush);
+  }
+
   function basename(path) {
     return String(path || '').split('/').pop();
   }
@@ -253,9 +350,12 @@
       }
       var item = json.item;
       if (kind === 'film') {
+        var startAt = Number(item.time) || 0;
         preparePlayback(item.path, function (url) {
           if (!url) return;
           Lampa.Player.play({ url: url, title: item.title, card: movie });
+          startTracking(item.path, startAt);
+          seekTo(startAt, item.path);
         });
         return;
       }
@@ -271,7 +371,10 @@
         if (label) label += ' · ';
         var name = basename(e.path).replace(/^S\d{1,2}E\d{1,4}\s*[-–—.]?\s*/i, '');
         return {
-          title: label + name,
+          title: watchBadge(e.time, e.duration) + label + name,
+          fname: label + name,
+          time: Number(e.time) || 0,
+          duration: Number(e.duration) || 0,
           season: e.season,
           episode: e.episode,
           url: playUrl(e.path),
@@ -283,11 +386,15 @@
       function playAt(index) {
         var sel = items[index];
         if (!sel) return;
-        preparePlayback(sel.path, function (url) {
+        var startAt = Number(sel.time) || 0;
+        var path = sel.path;
+        preparePlayback(path, function (url) {
           if (!url) return;
           sel.url = url;
-          Lampa.Player.play({ url: url, title: sel.title, card: movie, playlist: items });
+          Lampa.Player.play({ url: url, title: sel.fname, card: movie, playlist: items });
           Lampa.Player.playlist(items);
+          startTracking(path, startAt);
+          seekTo(startAt, path);
           if (items[index + 1]) {
             preparePlayback(items[index + 1].path, function (next) {
               if (next) {
@@ -427,6 +534,7 @@
     if (started) return;
     started = true;
     installTorrentHook();
+    installTracker();
     refreshLibrary();
     setInterval(periodic, 20000);
   }

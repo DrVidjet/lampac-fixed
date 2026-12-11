@@ -109,6 +109,81 @@ def save_state():
         log("state save failed:", e)
 
 
+# ---------------------------------------------------------------- позиции просмотра
+
+POS_FILE = os.path.join(STATE_DIR, "positions.json")
+_positions = {}
+_pos_lock = threading.Lock()
+
+
+def load_positions():
+    try:
+        with open(POS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            with _pos_lock:
+                _positions.update({k: v for k, v in data.items() if isinstance(v, dict)})
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log("positions load failed:", e)
+
+
+def save_positions():
+    tmp = POS_FILE + ".tmp"
+    with _pos_lock:
+        snapshot = dict(_positions)
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f, ensure_ascii=False)
+        os.replace(tmp, POS_FILE)
+        try:
+            os.chmod(POS_FILE, 0o600)
+        except Exception:
+            pass
+    except Exception as e:
+        log("positions save failed:", e)
+
+
+def pos_for(rel):
+    with _pos_lock:
+        p = dict(_positions.get(rel) or {})
+    try:
+        return {"time": round(float(p.get("time") or 0), 1),
+                "duration": round(float(p.get("duration") or 0), 1),
+                "updated": int(p.get("updated") or 0)}
+    except (TypeError, ValueError):
+        return {"time": 0.0, "duration": 0.0, "updated": 0}
+
+
+def set_pos(rel, t, duration):
+    t = max(0.0, float(t or 0))
+    duration = max(0.0, float(duration or 0))
+    if duration > 0 and t > duration:
+        t = duration
+    with _pos_lock:
+        if t < 5 and not (duration > 0 and duration - t < 5):
+            _positions.pop(rel, None)  # почти с нуля — позицию не храним
+        else:
+            _positions[rel] = {"time": round(t, 1), "duration": round(duration, 1),
+                               "updated": int(time.time())}
+    save_positions()
+    return pos_for(rel)
+
+
+def with_positions(item, kind):
+    if not item:
+        return item
+    out = dict(item)
+    if kind == "film":
+        out.update(pos_for(out.get("path") or ""))
+    else:
+        out["episodes"] = [dict(e, **pos_for(e.get("path") or ""))
+                           for e in item.get("episodes") or []]
+    return out
+
+
 # ---------------------------------------------------------------- qBittorrent
 
 _qbt = {"cookie": None}
@@ -978,7 +1053,29 @@ class Handler(BaseHTTPRequestHandler):
                                  (q.get("title") or [""])[0],
                                  (q.get("original") or [""])[0],
                                  (q.get("year") or [""])[0])
+                if item:
+                    item = with_positions(item, kind)
                 return self.send_json({"found": bool(item), "item": item})
+
+            if path == "/localfilms/api/position":
+                data = {k: v[0] for k, v in q.items()}
+                if method in ("POST", "DELETE"):
+                    data.update(self.body_json())
+                full = self.resolve_media(data.get("path") or data.get("p") or "")
+                if not full:
+                    return self.send_json({"ok": False, "error": "not found"}, 404)
+                rel = rel_to_base(full)
+                if method == "DELETE" or str(data.get("reset") or "") == "1":
+                    with _pos_lock:
+                        _positions.pop(rel, None)
+                    save_positions()
+                    return self.send_json({"ok": True, "item": pos_for(rel)})
+                try:
+                    t = float(data.get("time") or 0)
+                    dur = float(data.get("duration") or 0)
+                except (TypeError, ValueError):
+                    return self.send_json({"ok": False, "error": "bad time"}, 400)
+                return self.send_json({"ok": True, "item": set_pos(rel, t, dur)})
 
             if path == "/localfilms/api/download" and method == "POST":
                 data = self.body_json()
@@ -1136,6 +1233,7 @@ def main():
     os.makedirs(ROOTS["film"], exist_ok=True)
     os.makedirs(ROOTS["serial"], exist_ok=True)
     load_state()
+    load_positions()
     qbt_login_if_needed()
     threading.Thread(target=migrate_legacy_cache, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()

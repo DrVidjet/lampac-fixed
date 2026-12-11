@@ -15,6 +15,7 @@
 """
 import base64
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -130,6 +131,7 @@ def start_job(url, request_host=""):
         "ffmpeg", "-hide_banner", "-loglevel", "warning", "-y",
         "-user_agent", "Mozilla/5.0",
         "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+        "-progress", "pipe:1", "-nostats",
         "-i", src,
         "-map", "0:v:0", "-map", "0:a:0?",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
@@ -150,11 +152,69 @@ def start_job(url, request_host=""):
         JOBS.pop(oldest, None)
         print("job limit: killed %s" % oldest, file=sys.stderr, flush=True)
     JOBS[jid] = {
-        "proc": subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log),
+        "proc": subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log),
         "url": url,
         "last": time.time(),
+        "pos": 0.0,
+        "done": False,
+        "ended": 0.0,
     }
+    threading.Thread(target=read_progress, args=(JOBS[jid],), daemon=True).start()
     return jid
+
+
+def read_progress(job):
+    """Читаем поток -progress: позиция транскода в секундах, флаг завершения."""
+    stream = job["proc"].stdout
+    if stream is None:
+        return
+    for raw in iter(stream.readline, b""):
+        line = raw.decode("utf-8", "ignore").strip()
+        if line.startswith("out_time_us="):
+            try:
+                job["pos"] = max(job["pos"], int(line.split("=", 1)[1]) / 1000000.0)
+            except ValueError:
+                pass
+        elif line.startswith("out_time="):
+            try:
+                h, m, s = line.split("=", 1)[1].split(":")
+                job["pos"] = max(job["pos"], int(h) * 3600 + int(m) * 60 + float(s))
+            except ValueError:
+                pass
+        elif line == "progress=end":
+            job["done"] = True
+            job["ended"] = time.time()
+    try:
+        stream.close()
+    except Exception:
+        pass
+
+
+def job_by_query(q):
+    jid = (q.get("jid") or [""])[0]
+    if jid:
+        return jid
+    raw = (q.get("url") or [""])[0]
+    url = raw
+    if raw and not raw.startswith("http"):
+        try:
+            url = base64.b64decode(raw).decode()
+        except Exception:
+            url = ""
+    return hashlib.sha1(url.encode()).hexdigest()[:16] if url else ""
+
+
+def stop_job(jid):
+    job = JOBS.pop(jid, None)
+    if not job:
+        return False
+    try:
+        if job["proc"].poll() is None:
+            job["proc"].kill()
+            job["proc"].wait(timeout=5)
+    except Exception:
+        pass
+    return True
 
 
 def watchdog():
@@ -167,7 +227,11 @@ def watchdog():
             if not job:
                 continue
             if job["proc"].poll() is not None:
-                JOBS.pop(jid, None)  # reap
+                if not job.get("ended"):
+                    job["ended"] = now
+                # завершённый job держим 5 минут: /status должен отдать позицию
+                if now - job["ended"] > 300:
+                    JOBS.pop(jid, None)
                 continue
             if now - job.get("last", 0) > IDLE_TIMEOUT:
                 try:
@@ -292,6 +356,43 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             self.pipe_media(url)
+            return
+
+        if u.path == "/status":
+            q = urllib.parse.parse_qs(u.query)
+            jid = job_by_query(q)
+            job = JOBS.get(jid) if jid else None
+            if job and job["proc"].poll() is None:
+                job["last"] = time.time()  # зритель жив: держим транскод
+            active = bool(job and job["proc"].poll() is None)
+            pos = job.get("pos", 0.0) if job else 0.0
+            body = json.dumps({
+                "jid": jid,
+                "active": active,
+                "position": round(pos, 2),
+                "done": bool(job and job.get("done")),
+            }).encode()
+            self.send_response(200)
+            self.cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if u.path == "/stop":
+            q = urllib.parse.parse_qs(u.query)
+            jid = job_by_query(q)
+            killed = stop_job(jid) if jid else False
+            body = json.dumps({"ok": True, "stopped": killed}).encode()
+            self.send_response(200)
+            self.cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if u.path == "/play":
