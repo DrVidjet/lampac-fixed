@@ -23,8 +23,14 @@
       var url = e.data.url;
       if (url.indexOf('/hlsx/') !== -1) return;
       var isTsStream = url.indexOf('/ts/stream') !== -1;
+      var u = null;
+      try { u = new URL(url, location.href); } catch (err) { return; }
+      var sameHost = u.hostname === location.hostname;
+      var isHls = /\.m3u8(\?|$)/i.test(u.pathname);
+      var isMp4 = /\.mp4(\?|$)/i.test(u.pathname);
       if (!isTsStream && url.indexOf('/ts/') !== -1) return;
-      if (!isTsStream && !/\.m3u8(\?|$)/i.test(url)) return;
+      if (!isTsStream && sameHost) return;
+      if (!isTsStream && !isHls && !isMp4) return;
       var b64 = encode(url);
       if (!b64 || busy) return;
 

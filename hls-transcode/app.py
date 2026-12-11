@@ -113,9 +113,10 @@ def needs_transcode(src, codecs):
     return any(not SAFE_CODECS.match(n) for n in names)
 
 
-def start_job(url, request_host=""):
+def start_job(url, request_host="", remux=False):
     src = local_url(url, request_host)
-    jid = hashlib.sha1(url.encode()).hexdigest()[:16]
+    key = url + ("|remux" if remux else "")
+    jid = hashlib.sha1(key.encode()).hexdigest()[:16]
     d = os.path.join(CACHE, jid)
     os.makedirs(d, exist_ok=True)
     job = JOBS.get(jid)
@@ -123,14 +124,17 @@ def start_job(url, request_host=""):
         return jid
     if os.path.exists(os.path.join(d, "index.m3u8")):
         return jid
+    codec = ["-c:v", "copy", "-c:a", "copy"] if remux else [
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "160k",
+    ]
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "warning", "-y",
         "-user_agent", "Mozilla/5.0",
         "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
         "-i", src,
         "-map", "0:v:0", "-map", "0:a:0?",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-c:a", "aac", "-b:a", "160k",
+    ] + codec + [
         "-f", "hls", "-hls_time", "6", "-hls_list_size", "0",
         "-hls_segment_filename", os.path.join(d, "seg_%05d.ts"),
         os.path.join(d, "index.m3u8"),
@@ -192,8 +196,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             host = self.headers.get("Host", "")
             src = local_url(url, host)
-            codecs = master_codecs(src)
+            path = urllib.parse.urlsplit(url).path.lower()
+            is_mp4 = path.endswith(".mp4")
+            # Для mp4 master playlist нет — не тратим лишний запрос к CDN.
+            codecs = "" if is_mp4 else master_codecs(src)
             if not needs_transcode(src, codecs):
+                if is_mp4:
+                    # Прогрессивный mp4 с чужого CDN часто без CORS: не отдаём
+                    # браузеру оригинал, а ремуксим в HLS через наш домен.
+                    cleanup()
+                    jid = start_job(url, host, remux=True)
+                    self.redirect("/hls/%s/index.m3u8" % jid)
+                    return
                 self.redirect(url)
                 return
             cleanup()
