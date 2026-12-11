@@ -24,9 +24,12 @@ import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 
 CACHE = os.environ.get("CACHE", "/cache")
 PORT = int(os.environ.get("PORT", "8090"))
+MAX_JOBS = int(os.environ.get("MAX_JOBS", "3"))
+IDLE_TIMEOUT = int(os.environ.get("IDLE_TIMEOUT", "90"))
 JOBS = {}
 
 # Внутренний origin lampac (контейнеры в network_mode: host -> 127.0.0.1).
@@ -136,8 +139,44 @@ def start_job(url, request_host=""):
         os.path.join(d, "index.m3u8"),
     ]
     log = open(os.path.join(d, "ffmpeg.log"), "wb")
-    JOBS[jid] = {"proc": subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log), "url": url}
+    # Лимит параллельных задач: самую старую по последнему обращению гасим.
+    active = [j for j, v in JOBS.items() if v["proc"].poll() is None]
+    if len(active) >= MAX_JOBS:
+        oldest = min(active, key=lambda j: JOBS[j].get("last", 0))
+        try:
+            JOBS[oldest]["proc"].kill()
+        except Exception:
+            pass
+        JOBS.pop(oldest, None)
+        print("job limit: killed %s" % oldest, file=sys.stderr, flush=True)
+    JOBS[jid] = {
+        "proc": subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log),
+        "url": url,
+        "last": time.time(),
+    }
     return jid
+
+
+def watchdog():
+    """Гасим транскоды, к которым давно не обращались (зритель ушёл), и reap'им зомби."""
+    while True:
+        time.sleep(10)
+        now = time.time()
+        for jid in list(JOBS):
+            job = JOBS.get(jid)
+            if not job:
+                continue
+            if job["proc"].poll() is not None:
+                JOBS.pop(jid, None)  # reap
+                continue
+            if now - job.get("last", 0) > IDLE_TIMEOUT:
+                try:
+                    job["proc"].kill()
+                    job["proc"].wait(timeout=5)
+                except Exception:
+                    pass
+                JOBS.pop(jid, None)
+                print("idle: killed %s" % jid, file=sys.stderr, flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -203,6 +242,41 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"ok")
             return
 
+        if u.path == "/duration":
+            q = urllib.parse.parse_qs(u.query)
+            raw = q.get("url", [""])[0]
+            url = raw
+            if not raw.startswith("http"):
+                try:
+                    url = base64.b64decode(raw).decode()
+                except Exception:
+                    url = ""
+            if not url.startswith("http"):
+                self.send_response(400)
+                self.cors()
+                self.end_headers()
+                return
+            host = self.headers.get("Host", "")
+            src = local_url(url, host)
+            try:
+                r = subprocess.run(
+                    ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                     "-of", "default=nw=1:nk=1", src],
+                    capture_output=True, text=True, timeout=30,
+                )
+                dur = float((r.stdout or "0").strip() or 0)
+            except Exception:
+                dur = 0
+            self.send_response(200)
+            self.cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            body = ('{"duration":%s}' % (("%.3f" % dur) if dur > 0 else "0")).encode()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if u.path == "/raw":
             q = urllib.parse.parse_qs(u.query)
             raw = q.get("url", [""])[0]
@@ -258,6 +332,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.cors()
                 self.end_headers()
                 return
+            job = JOBS.get(jid)
+            if job:
+                job["last"] = time.time()
             path = os.path.join(CACHE, jid, name)
             for _ in range(240):
                 if os.path.exists(path) and os.path.getsize(path) > 0:
@@ -297,4 +374,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(CACHE, exist_ok=True)
+    threading.Thread(target=watchdog, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
