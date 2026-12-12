@@ -154,6 +154,10 @@
 
       var url = e.data.url;
       if (url.indexOf('/hlsx/') !== -1) return;
+      // Плейлист /gst/<id>/master.m3u8 уже транскодируется модулем GStreamer в
+      // lampac; второй транскод поверх него не нужен, а такая задача живёт ~1 мин
+      // без heartbeat от клиента и отдаёт 404 — плеер получает 502.
+      if (url.indexOf('/gst/') !== -1) return;
       var isTsStream = url.indexOf('/ts/stream') !== -1;
       if (!isTsStream && url.indexOf('/ts/') !== -1) return;
       if (!isTsStream && !/\.m3u8(\?|$)/i.test(url)) return;

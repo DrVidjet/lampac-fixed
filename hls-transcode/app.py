@@ -124,9 +124,22 @@ def start_job(url, request_host=""):
     os.makedirs(d, exist_ok=True)
     job = JOBS.get(jid)
     if job and job["proc"].poll() is None:
+        job["last"] = time.time()
         return jid
-    if os.path.exists(os.path.join(d, "index.m3u8")):
-        return jid
+    # Готовый плейлист (закрыт #EXT-X-ENDLIST) отдаём повторно как VOD:
+    # перемотка и пауза работают, повторный транскод не нужен.
+    pl = os.path.join(d, "index.m3u8")
+    if os.path.exists(pl):
+        try:
+            with open(pl, encoding="utf-8", errors="ignore") as f:
+                if "#EXT-X-ENDLIST" in f.read():
+                    return jid
+        except OSError:
+            pass
+    # Иначе это остатки упавшей/убитой задачи: плейлист не растёт, hls.js
+    # получает fatal manifestLoadError и плеер висит. Чистим и стартуем заново.
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "warning", "-y",
         "-user_agent", "Mozilla/5.0",
@@ -153,6 +166,7 @@ def start_job(url, request_host=""):
         print("job limit: killed %s" % oldest, file=sys.stderr, flush=True)
     JOBS[jid] = {
         "proc": subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log),
+        "dir": d,
         "url": url,
         "last": time.time(),
         "pos": 0.0,
@@ -161,6 +175,25 @@ def start_job(url, request_host=""):
     }
     threading.Thread(target=read_progress, args=(JOBS[jid],), daemon=True).start()
     return jid
+
+
+def finalize_playlist(d):
+    """Закрываем плейлист: без #EXT-X-ENDLIST клиент считает поток живым и висит."""
+    if not d:
+        return
+    p = os.path.join(d, "index.m3u8")
+    try:
+        with open(p, "r+", encoding="utf-8") as f:
+            txt = f.read()
+            if not txt or "#EXT-X-ENDLIST" in txt:
+                return
+            if not txt.endswith("\n"):
+                txt += "\n"
+            f.seek(0)
+            f.write(txt + "#EXT-X-ENDLIST\n")
+            f.truncate()
+    except OSError:
+        pass
 
 
 def read_progress(job):
@@ -184,6 +217,7 @@ def read_progress(job):
         elif line == "progress=end":
             job["done"] = True
             job["ended"] = time.time()
+    finalize_playlist(job.get("dir"))
     try:
         stream.close()
     except Exception:
